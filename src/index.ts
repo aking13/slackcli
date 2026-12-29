@@ -2,16 +2,14 @@
 
 import chalk from 'chalk';
 import { createProgram } from './program.ts';
-import { notifyIfUpdateAvailable } from './lib/updater.ts';
 import { renderBanner, shouldShowBanner, shouldUseColor, supportsUnicode } from './lib/banner.ts';
 import { getAppVersion } from './version.ts';
 
 const program = createProgram();
 
-// Show update notification after command output if a newer version is cached.
-// Not awaited on purpose: the notice prints from a `beforeExit` handler, and
-// awaiting would hold up the command on the background release check.
-void notifyIfUpdateAvailable();
+// No update notice in this build (see FORK.md): upstream checks GitHub for a
+// newer shaharia-lab/slackcli release here and advertises "slackcli update".
+// That release is not an update for this build, so nothing is checked.
 
 // Bare `slackcli` in a terminal gets the welcome screen and exits 0. Anything
 // else, including a bare run from a script or pipe, goes to Commander, which

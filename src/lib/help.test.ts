@@ -218,13 +218,21 @@ describe('renderRootFooter', () => {
       'SLACKCLI_LOG_DIR',
       'SLACKCLI_BROWSER',
       'SLACKCLI_BROWSER_PROFILE',
-      'SLACKCLI_NO_UPDATE_NOTIFIER',
       '--json',
       'slackcli <command> --help',
     ]) {
       expect(footer).toContain(text);
     }
     expect(footer.split('\n').every((line) => line.length <= 80)).toBe(true);
+  });
+
+  it('does not offer a switch for an update notice this build never shows', () => {
+    expect(renderRootFooter()).not.toContain('SLACKCLI_NO_UPDATE_NOTIFIER');
+  });
+
+  it('says that writes need a named workspace when several are stored', () => {
+    const footer = renderRootFooter().replace(/\s+/g, ' ');
+    expect(footer).toContain('never fall back to the stored default when more than one workspace is stored');
   });
 
   it('aligns the environment variable descriptions in one column', () => {

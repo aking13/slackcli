@@ -1,68 +1,60 @@
 import { Command } from 'commander';
-import { checkForUpdates, getUpdateHint, performUpdate, quoteCommand } from '../lib/updater.ts';
-import { success, error, info } from '../lib/formatter.ts';
+import { error, info } from '../lib/formatter.ts';
+import { FORK_REPO, selfUpdateNotice, UPSTREAM_REPO } from '../lib/fork.ts';
 import { describeCommand, type CommandHelp } from '../lib/help.ts';
+import { getAppVersion } from '../version.ts';
+
+// Self-update is turned off in this build (see FORK.md and src/lib/fork.ts):
+// upstream's `update` downloads the shaharia-lab/slackcli release and replaces
+// the running binary, which would silently remove everything this build adds.
+// The commands stay, so a script or a habit that runs them gets an answer
+// instead of "unknown command"; neither touches the network or the binary.
+// `src/lib/updater.ts` is kept as upstream wrote it and is no longer called.
 
 // --help content, kept apart from the command chains below (#324).
 const HELP = {
   group: {
-    summary: 'Install the latest slackcli release',
+    summary: 'Explain how this build is updated',
     description:
-      'Download the latest release binary for this platform from GitHub, verify its SHA-256 digest, and ' +
-      'replace the running binary in place. Use "update check" to only report whether a newer version exists.',
+      `Self-update is turned off: this build comes from ${FORK_REPO}, and the ${UPSTREAM_REPO} release that ` +
+      'upstream\'s "update" installs would replace it. It prints how to update instead and exits 1, ' +
+      'changing nothing. Use "update check" to print the installed version.',
     examples: [
       'slackcli update check',
       'slackcli update',
     ],
     notes: [
-      'Acts immediately, with no confirmation prompt. Restart slackcli afterwards to use the new version.',
-      'Does nothing when installed via Homebrew (prints "brew upgrade slackcli") or run from source with bun (prints "git pull").',
-      'Stops before downloading when the install folder is not writable: re-run as "sudo slackcli update", ' +
-        'or from an Administrator terminal on Windows.',
+      'Never downloads anything and never replaces the binary. Exits 1, so a script that expected an update notices.',
+      `To update, rebuild from ${FORK_REPO}: git pull && bun install && bun run build (or build:linux).`,
+      'There is no update notice either: no command checks GitHub for a newer release.',
     ],
   },
   check: {
-    summary: 'Check whether a newer release exists',
+    summary: 'Print the installed version of this build',
     description:
-      'Ask GitHub for the latest release and print the current and latest versions. ' +
-      'Changes nothing; run "slackcli update" to install.',
+      'Print the installed version and where this build comes from. It does not ask GitHub for anything: ' +
+      `a newer ${UPSTREAM_REPO} release is not an update for this build.`,
     examples: ['slackcli update check'],
     notes: [
-      'Always queries GitHub, ignoring the update-notice cache and SLACKCLI_NO_UPDATE_NOTIFIER.',
-      'When GitHub cannot be reached it prints "Unable to check for updates", then the up-to-date message, and exits 0.',
+      'Makes no network request and changes nothing. Exits 0.',
+      `To see whether ${FORK_REPO} has moved, compare with its default branch: git fetch && git log HEAD..origin/main.`,
     ],
   },
 } satisfies Record<string, CommandHelp>;
 
 export function createUpdateCommand(): Command {
   const update = describeCommand(new Command('update'), HELP.group)
-    .action(async () => {
-      try {
-        await performUpdate();
-      } catch (err: any) {
-        error('Update failed', err.message);
-        process.exit(1);
-      }
+    .action(() => {
+      const [headline, ...rest] = selfUpdateNotice(getAppVersion());
+      // The hint is printed indented; keep its second line under the first.
+      error(headline, rest.join('\n   '));
+      process.exitCode = 1;
     });
 
-  // Check for updates
   describeCommand(update.command('check'), HELP.check)
-    .action(async () => {
-      try {
-        const result = await checkForUpdates(false);
-
-        info(`Current version: v${result.currentVersion}`);
-
-        if (result.updateAvailable && result.latestVersion) {
-          info(`Latest version: ${result.latestVersion}`);
-          success(`Update available! Run ${getUpdateHint(quoteCommand)} to update.`);
-        } else {
-          success('You are on the latest version!');
-        }
-      } catch (err: any) {
-        error('Failed to check for updates', err.message);
-        process.exit(1);
-      }
+    .action(() => {
+      info(`Current version: v${getAppVersion()}`);
+      for (const line of selfUpdateNotice(getAppVersion())) info(line);
     });
 
   return update;
