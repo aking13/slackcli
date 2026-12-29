@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1-ak.1] - aking13/slackcli build
+
+Upstream v0.21.1 plus the behaviour of aking13/slackcli. [FORK.md](FORK.md) describes each item.
+
+### Changed
+- **`conversations read` prints channel history newest first and defaults `--limit` to 20**: `--oldest-first` restores upstream's order; a thread is always in order, parent first
+- **`conversations read --json` messages carry `ts_iso`, `user_name`, `permalink`, `is_thread_parent`, `transcript` and `thread_replies`, and Slack's complete file objects** in `files` instead of a reduced summary. The top-level fields are unchanged
+- **`messages draft` stores the text exactly as given** so `messages list-drafts --json` reads it back unchanged; `--mrkdwn` gives upstream's formatting
+- **`files transcript` generates a missing transcript** (`files.retranscribe`, polling for up to `--timeout` seconds, default 120); `--no-generate` only reads an existing one
+- **Commands that write to Slack are refused without `--workspace` (or `SLACKCLI_WORKSPACE`) when more than one workspace is stored**, `--dry-run` included
+- **`slackcli update` refuses and `update check` no longer contacts GitHub; the update notice is removed**, so this build is never replaced by the upstream release
+- **`scripts/build.ts` builds on a Bun older than 1.4.1** with a warning and fewer optimisations instead of exiting
+
+### Added
+- **`conversations read --since <when>`** (ISO date or datetime, `36h`/`7d`/`2w`, `7wd` working days), **`--include-threads`**, **`--include-transcripts` / `--no-include-transcripts`** and **`--output <file>`**
+- **`messages draft --file <path>`** (repeatable): attaches files uploaded without being shared; `--json` adds `file_ids`
+- **A readable error for Slack's one-draft-per-thread rule** (`attached_draft_exists`)
+- **`files list`**, **`files download-all`** and **`search files`**
+- **`files transcript --channel <id> --ts <ts> [--thread-ts <ts>]`** to name a clip by the message it is attached to
+- **Case-insensitive workspace matching** for `--workspace` and `SLACKCLI_WORKSPACE`, after every exact match has failed
+
 ## [0.21.1] - 2026-12-19
 
 ### Security

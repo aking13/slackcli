@@ -18,7 +18,7 @@ slackcli/
 │   ├── lib/                      All logic; tests live beside each file
 │   ├── test-support/             Test-only helpers (never imported by src/)
 │   └── types/index.ts            Shared interfaces
-├── scripts/build.ts              Compile wrapper: checks Bun >= 1.4.1, injects __APP_VERSION__
+├── scripts/build.ts              Compile wrapper: picks flags for the Bun in use, injects __APP_VERSION__
 ├── scripts/release-announcement.ts  Builds the Discord release announcement payload for release.yml
 ├── .github/workflows/            CI, tests, SonarQube Cloud scan, release, policy checks
 ├── .github/ISSUE_TEMPLATE/       Issue forms; blank issues are disabled

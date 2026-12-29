@@ -66,37 +66,16 @@ slackcli --help
 
 ## Updating
 
+This build does not update itself. `slackcli update` refuses and exits 1,
+because it would install the upstream release and remove what this build adds
+(see [FORK.md](../../FORK.md#updates)); `slackcli update check` prints the
+installed version without contacting GitHub; and there is no update notice.
+
+To update, rebuild from the repository:
+
 ```bash
-slackcli update check   # report the latest release without changing anything
-slackcli update         # download and replace the running binary in place
+git pull && bun install && bun run build   # or: bun run build:linux
 ```
-
-`slackcli update` downloads the release asset for your platform, verifies its
-SHA-256 digest against the digest GitHub publishes for that asset, and only then
-replaces the binary. A missing or mismatched digest aborts the update rather
-than installing an unverified file.
-
-Two cases where `slackcli update` deliberately does nothing:
-
-- **Installed via Homebrew.** Use `brew upgrade slackcli`; the self-updater
-  detects a Homebrew path, prints that hint and exits without downloading or
-  touching the binary, so it does not fight the package manager.
-- **Running from source** (`bun run dev`). There is no binary to replace — use
-  `git pull`.
-
-If the binary sits in a folder you cannot write to, such as `/usr/local/bin`,
-`slackcli update` stops before downloading anything and tells you to run
-`sudo slackcli update` instead (on Windows: run `slackcli update` from an
-Administrator terminal). The update notice and `update check` suggest the same
-command. slackcli never elevates itself. Installing to `~/.local/bin` avoids the
-need for `sudo` altogether.
-
-SlackCLI also checks for new releases in the background at most once every 24
-hours and prints a one-line notice after your command's output when a newer
-version exists. The result is cached in `~/.config/slackcli/update-check.json`.
-The notice is never shown during `slackcli update` or `slackcli update check`,
-and a successful `slackcli update` refreshes the cache with the version it just
-installed.
 
 The background check never holds up your command: it gives GitHub 1.5 seconds
 to answer and then gives up quietly, and after a failed check (offline, proxy,

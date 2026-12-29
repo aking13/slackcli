@@ -1,5 +1,7 @@
 # Send, reply, edit, delete and react to Slack messages
 
+> **This build differs for `messages draft`**: `--file <path>` attaches files, and the text is stored exactly as given unless `--mrkdwn` is passed. Every write also needs `--workspace` when several workspaces are stored. See [FORK.md](../../FORK.md#messages-draft).
+
 `slackcli messages` sends, edits, deletes, reacts to and unreacts from messages, creates, lists,
 sends, and deletes drafts, and schedules messages for later.
 

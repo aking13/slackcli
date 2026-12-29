@@ -1,5 +1,7 @@
 # Inspect, read and download Slack files
 
+> **This build adds** `files list`, `files download-all`, and transcript generation in `files transcript` (it asks Slack to transcribe a clip that has no transcript; `--no-generate` only reads one). See [FORK.md](../../FORK.md#files-and-search) and each command's `--help`.
+
 `slackcli files` inspects metadata, prints textual content and clip
 transcripts, and downloads Slack-hosted files. Every command accepts a file ID
 or Slack file URL.

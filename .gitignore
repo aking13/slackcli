@@ -53,3 +53,6 @@ docs/internal/
 secrets/
 credentials/
 *.secret
+
+# Intermediate file an interrupted or older `bun build --compile` leaves behind
+*.bun-build

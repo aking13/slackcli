@@ -1,5 +1,7 @@
 # Use several Slack workspaces from one CLI
 
+> **This build differs**: a command that writes to Slack is refused without `--workspace` or `SLACKCLI_WORKSPACE` when more than one workspace is stored, and workspace names and IDs match whatever their case. See [FORK.md](../../FORK.md#write-safety).
+
 Every authenticated Slack workspace is stored under a **profile key** in
 `~/.config/slackcli/workspaces.json`. The first workspace you add automatically
 becomes the default; every command uses the default unless you pass

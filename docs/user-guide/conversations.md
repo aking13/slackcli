@@ -38,8 +38,11 @@ exact `--cursor` command for the next page is printed (human output) or set on
 Read channel history, or one thread.
 
 ```bash
-# Recent messages in a channel (oldest first)
+# The 20 most recent messages in a channel, newest first
 slackcli conversations read C1234567890
+
+# Everything since a date, with thread replies inline, written to a file
+slackcli conversations read C1234567890 --since 2026-07-01 --include-threads --json --output ./channel.json
 
 # One thread
 slackcli conversations read C1234567890 --thread-ts=1234567890.123456
@@ -66,14 +69,22 @@ slackcli conversations read C1234567890 --oldest="$CURSOR" --exclude-self --json
 | `--permalink <url>` | — | Replaces the channel argument and `--thread-ts` |
 | `--exclude-replies` | off | Drop threaded replies from channel history |
 | `--exclude-self` | off | Drop messages sent by the authenticated user (or, for a bot token, its bot) |
-| `--limit <number>` | `100` | How many messages |
+| `--limit <number>` | `20` | How many messages |
+| `--oldest-first` | off | Print channel history oldest first instead of newest first |
 | `--oldest` / `--latest` | — | Time range bounds (`1234567890.123456`, `p1234567890123456`, or epoch seconds); only messages strictly newer than `--oldest` are shown |
+| `--since <when>` | — | Start of the range as an ISO date or datetime, a duration (`36h`, `7d`, `2w`) or working days (`7wd`). Without `--limit` it reads the whole window. Not with `--oldest` |
+| `--include-threads` | off | Fetch each thread's replies; `--json` puts them in `thread_replies` |
+| `--no-include-transcripts` | — | Leave out the transcripts of already-transcribed clips (included by default as `transcript`) |
+| `--output <file>` | — | Write the result to a file instead of stdout |
 | `--json` | off | JSON output, including `ts` and `thread_ts` |
 | `--fields <list>` | all | With `--json`, only these comma-separated fields (dot paths allowed) |
 
-Channel history comes back newest-first from Slack and is reversed so you read
-top to bottom. Thread replies are already chronological. `--json` also includes
-reactions, blocks, attachments, file metadata, and a resolved `users` array.
+Channel history is printed newest first, as Slack returns it; `--oldest-first`
+reverses it so you read top to bottom. A thread is always chronological, parent
+first. `--json` also includes reactions, blocks, attachments, Slack's complete
+file objects, and a resolved `users` array; each message has `ts_iso`,
+`user_name`, `permalink`, `transcript` and `thread_replies` as well. This
+differs from upstream SlackCLI: see [FORK.md](../../FORK.md#conversations-read).
 A table in a message (a Slack `table` block, sent in `blocks` or
 `attachments` rather than in the message text) prints as aligned rows under
 the message text. A legacy attachment, the usual shape of bot notifications

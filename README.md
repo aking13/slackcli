@@ -1,3 +1,9 @@
+> **This is the aking13/slackcli build** of [shaharia-lab/slackcli](https://github.com/shaharia-lab/slackcli),
+> based on upstream v0.21.1 (`slackcli --version` prints `0.21.1-ak.1`). It reads channels newest first,
+> attaches files to drafts, lists and batch-downloads files, generates clip transcripts, requires
+> `--workspace` for writes when several workspaces are stored, and never self-updates.
+> **[FORK.md](FORK.md) lists every difference from upstream.** The rest of this README is upstream's.
+
 <div align="center">
 
 <img src="assets/banner.png" alt="SlackCLI — the Slack CLI for humans and AI agents. Read, send, search and reply across one or many Slack workspaces from the terminal. No Slack app needed." width="1000">

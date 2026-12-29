@@ -1,5 +1,7 @@
 # Search Slack messages, channels and people
 
+> **This build adds** `search files`, with the same query and paging flags as `search messages`. See [FORK.md](../../FORK.md#files-and-search) and `slackcli search files --help`.
+
 `slackcli search` covers messages, channels, and people. Every subcommand
 accepts `--workspace <id|name>` and `--json`; with `--json`, [`--fields`](scripting.md#keeping-output-small---fields-and---limit)
 trims each result to the fields you name (`--fields ts,user,text,channel.name,permalink`).
