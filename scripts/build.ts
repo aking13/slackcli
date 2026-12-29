@@ -58,11 +58,54 @@ export const COMPILE_FLAGS = [
   '--format=esm',
 ];
 
+/** The flags that need MIN_BUN_VERSION: an older Bun builds without them. */
+export const NEWER_BUN_FLAGS = ['--bytecode', '--splitting', '--format=esm'];
+
+const DOTENV_FLAG = '--no-compile-autoload-dotenv';
+
+export interface BuildPlan {
+  /** The `bun build` flags to compile with. */
+  flags: string[];
+  /** What the reduced build loses, one line each; empty for a full build. */
+  warnings: string[];
+}
+
+/**
+ * Which flags to build with on this Bun (fork change, see FORK.md). Upstream
+ * refuses to build below MIN_BUN_VERSION. This build is compiled from source
+ * wherever it is used (`bun run build:linux` in a session-start hook), on
+ * whatever Bun that machine has, and a refusal there means no slackcli at all.
+ * So an older Bun still produces a working binary, without the start-up
+ * optimisations it cannot do, and says what is missing.
+ *
+ * `problem` is checkBunVersion()'s answer and `buildHelp` the text of
+ * `bun build --help`, which tells whether this Bun knows the .env switch. Pure.
+ */
+export function planBuild(problem: string | null, buildHelp: string): BuildPlan {
+  if (problem === null) return { flags: COMPILE_FLAGS, warnings: [] };
+
+  const hasDotenvFlag = buildHelp.includes(DOTENV_FLAG);
+  const flags = COMPILE_FLAGS.filter(
+    (flag) => !NEWER_BUN_FLAGS.includes(flag) && (flag !== DOTENV_FLAG || hasDotenvFlag),
+  );
+  const warnings = [
+    problem,
+    `Building anyway, without ${NEWER_BUN_FLAGS.join(' ')}: the binary works the same but starts more slowly.`,
+  ];
+  if (!hasDotenvFlag) {
+    warnings.push(
+      `This Bun has no ${DOTENV_FLAG}: the binary will load a .env file from the directory it is run in, ` +
+        'so a SLACK_BOT_TOKEN, SLACKCLI_TOKEN or SLACKCLI_WORKSPACE in one changes which workspace it uses.',
+    );
+  }
+  return { flags, warnings };
+}
+
 /**
  * The `bun build` command line for `args` (this script's own arguments) and
  * the package version. Pure, so the tests can check it on any Bun.
  */
-export function buildCommand(args: string[], version: string): string[] {
+export function buildCommand(args: string[], version: string, flags: string[] = COMPILE_FLAGS): string[] {
   const outfileArg = args.find((a) => a.startsWith('--outfile='));
   const outfile = outfileArg?.slice('--outfile='.length) ?? 'dist/slackcli';
   const extraArgs = args.filter((a) => !a.startsWith('--outfile='));
@@ -70,7 +113,7 @@ export function buildCommand(args: string[], version: string): string[] {
   return [
     'bun',
     'build',
-    ...COMPILE_FLAGS,
+    ...flags,
     ...(hasTarget ? [] : ['--sourcemap']),
     ...extraArgs,
     '--define',
@@ -80,13 +123,13 @@ export function buildCommand(args: string[], version: string): string[] {
   ];
 }
 
-async function build(): Promise<never> {
+async function build(flags: string[]): Promise<never> {
   // Imported here, after the version check: Bun 1.0.0 cannot import a named
   // export from JSON, and a top-level import would fail before the check ran.
   const { version } = await import('../package.json');
   const cwd = join(import.meta.dir, '..');
 
-  const result = Bun.spawnSync(buildCommand(process.argv.slice(2), version), {
+  const result = Bun.spawnSync(buildCommand(process.argv.slice(2), version, flags), {
     stdout: 'inherit',
     stderr: 'inherit',
     cwd,
@@ -98,9 +141,11 @@ async function build(): Promise<never> {
 // Guarded so the tests can import checkBunVersion without starting a build.
 if (import.meta.main) {
   const problem = checkBunVersion(Bun.version);
-  if (problem) {
-    console.error(problem);
-    process.exit(1);
-  }
-  await build();
+  // Asked only on an older Bun: a supported one needs no help text.
+  const buildHelp = problem === null
+    ? ''
+    : Bun.spawnSync(['bun', 'build', '--help'], { stdout: 'pipe', stderr: 'pipe' }).stdout.toString();
+  const plan = planBuild(problem, buildHelp);
+  for (const warning of plan.warnings) console.error(`warning: ${warning}`);
+  await build(plan.flags);
 }
