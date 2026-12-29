@@ -202,6 +202,11 @@ export function renderRootFooter(width = HELP_WIDTH): string {
         'stored default, with nothing stored. Precedence: --workspace > SLACKCLI_WORKSPACE > ' +
         'token variable > stored default.',
     ),
+    item(
+      'Commands that write to Slack (the ones that take --dry-run) never fall back to the stored ' +
+        'default when more than one workspace is stored: name it with --workspace or ' +
+        'SLACKCLI_WORKSPACE. Workspace names and IDs match whatever their case.',
+    ),
     '',
     'Environment:',
     env('SLACKCLI_WORKSPACE', 'Workspace to use when --workspace is not given'),

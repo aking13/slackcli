@@ -15,8 +15,23 @@ import { createUsersCommand } from './commands/users.ts';
 import { installRootHelp, installUsageErrorHint } from './lib/help.ts';
 import { installUsageErrorLogging, startLogging } from './lib/logger.ts';
 import { installProcessErrorHandlers } from './lib/process-errors.ts';
-import { setJsonErrorMode } from './lib/command-errors.ts';
+import { failCommand, setJsonErrorMode } from './lib/command-errors.ts';
+import { isSlackWrite, requireExplicitWorkspace, WorkspaceRequiredError } from './lib/write-guard.ts';
 import { getAppVersion } from './version.ts';
+
+// A write names its workspace when several are stored (see write-guard.ts).
+// Refused here, before the action: nothing has been printed or sent yet.
+async function guardWrite(command: Command): Promise<void> {
+  try {
+    await requireExplicitWorkspace(command.opts().workspace);
+  } catch (err) {
+    // Anything else (an unreadable config file, say) is the command's to
+    // report, with its own context, when it resolves the workspace itself.
+    if (!(err instanceof WorkspaceRequiredError)) return;
+    failCommand(err, { json: command.opts().json === true, hint: err.hint });
+    process.exit(1);
+  }
+}
 
 /**
  * Build the whole command tree. Kept apart from `src/index.ts`, which parses
@@ -42,6 +57,8 @@ export function createProgram(): Command {
     setJsonErrorMode(actionCommand.opts().json === true);
     // After logging is configured, so an unhandled error lands in the log file.
     installProcessErrorHandlers();
+    // Only a write returns a promise here: every other command starts as before.
+    if (isSlackWrite(actionCommand)) return guardWrite(actionCommand);
   });
 
   // Add commands

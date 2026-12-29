@@ -137,6 +137,58 @@ describe('resolveWorkspace', () => {
     expect(() => resolveWorkspace(data, 'Acme')).toThrow(AmbiguousWorkspaceError);
   });
 
+  // Case-insensitive fallback (FORK.md): `--workspace acme` finds "Acme".
+  describe('ignoring case', () => {
+    const data: WorkspacesData = {
+      default_workspace: 'T0AAA1',
+      workspaces: {
+        T0AAA1: browser({ workspace_id: 'T0AAA1', workspace_name: 'AcmeCorp' }),
+        T0BBB2: browser({ workspace_id: 'T0BBB2', workspace_name: 'betalabs' }),
+        'ci-bot': standard({ workspace_id: 'T0BBB2', workspace_name: 'betalabs-bot', profile: 'ci-bot' }),
+      },
+    };
+
+    it('matches a workspace name typed in another case', () => {
+      expect(resolveWorkspace(data, 'acmecorp')?.key).toBe('T0AAA1');
+      expect(resolveWorkspace(data, 'ACMECORP')?.key).toBe('T0AAA1');
+      expect(resolveWorkspace(data, 'BetaLabs')?.key).toBe('T0BBB2');
+    });
+
+    it('matches a team ID, a profile key and a profile name typed in another case', () => {
+      expect(resolveWorkspace(data, 't0aaa1')?.key).toBe('T0AAA1');
+      expect(resolveWorkspace(data, 'CI-BOT')?.key).toBe('ci-bot');
+    });
+
+    it('still prefers an exact match over a case-insensitive one', () => {
+      const twins: WorkspacesData = {
+        workspaces: {
+          T1: browser({ workspace_id: 'T1', workspace_name: 'Acme' }),
+          T2: browser({ workspace_id: 'T2', workspace_name: 'acme' }),
+        },
+      };
+      expect(resolveWorkspace(twins, 'Acme')?.key).toBe('T1');
+      expect(resolveWorkspace(twins, 'acme')?.key).toBe('T2');
+    });
+
+    it('is ambiguous when only the case-insensitive form matches several profiles', () => {
+      const twins: WorkspacesData = {
+        workspaces: {
+          T1: browser({ workspace_id: 'T1', workspace_name: 'Acme' }),
+          T2: browser({ workspace_id: 'T2', workspace_name: 'acme' }),
+        },
+      };
+      expect(() => resolveWorkspace(twins, 'ACME')).toThrow(AmbiguousWorkspaceError);
+    });
+
+    it('is ambiguous for a lower-case team ID shared by two profiles, as the exact ID is', () => {
+      expect(() => resolveWorkspace(data, 't0bbb2')).toThrow(AmbiguousWorkspaceError);
+    });
+
+    it('returns null when nothing matches in any case', () => {
+      expect(resolveWorkspace(data, 'impact')).toBeNull();
+    });
+  });
+
   it('prefers an exact profile key over an id/name collision', () => {
     // A record whose key happens to equal another record's workspace_id must
     // still resolve by the exact key first.

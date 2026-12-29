@@ -178,10 +178,10 @@ export class AmbiguousWorkspaceError extends InvalidInputError {
 // Resolve a selector to a single stored record.
 //
 // Order: exact profile key -> explicit `profile` field -> unambiguous
-// workspace_id -> unambiguous workspace_name. A selector that resolves to more
-// than one record at any stage throws AmbiguousWorkspaceError rather than
-// guessing. Returns null when nothing matches. With no identifier, returns the
-// default workspace (legacy behavior).
+// workspace_id -> unambiguous workspace_name -> the same, ignoring case. A
+// selector that resolves to more than one record at any stage throws
+// AmbiguousWorkspaceError rather than guessing. Returns null when nothing
+// matches. With no identifier, returns the default workspace (legacy behavior).
 export function resolveWorkspace(
   data: WorkspacesData,
   identifier?: string,
@@ -218,6 +218,21 @@ export function resolveWorkspace(
   if (byName.length === 1) return { key: byName[0][0], config: byName[0][1] };
   if (byName.length > 1) {
     throw new AmbiguousWorkspaceError(identifier, byName.map(([k]) => k));
+  }
+
+  // 5. The same four, ignoring case, tried only after every exact match has
+  // failed so an exact selector never changes meaning. `--workspace acme`
+  // finds "Acme", and a team ID typed in lower case finds its profile. One
+  // selector that reaches several profiles this way is still ambiguous.
+  const lower = identifier.toLowerCase();
+  const loose = entries.filter(([key, c]) =>
+    key.toLowerCase() === lower
+    || c.profile?.toLowerCase() === lower
+    || c.workspace_id.toLowerCase() === lower
+    || c.workspace_name.toLowerCase() === lower);
+  if (loose.length === 1) return { key: loose[0][0], config: loose[0][1] };
+  if (loose.length > 1) {
+    throw new AmbiguousWorkspaceError(identifier, loose.map(([k]) => k));
   }
 
   return null;
