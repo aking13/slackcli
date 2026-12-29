@@ -120,6 +120,14 @@ export interface SlackFile {
   // Audio and video clips: Slack's transcript as a WebVTT file, and its state.
   vtt?: string;
   transcription?: SlackFileTranscription;
+  // Video clips: the direct mp4 rendition, and whether Slack can transcribe it.
+  mp4?: string;
+  is_transcription_region_supported?: boolean;
+  // Where the file is shared (files.list).
+  channels?: string[];
+  groups?: string[];
+  ims?: string[];
+  is_external?: boolean;
 }
 
 export interface SlackFileTranscription {
@@ -144,6 +152,10 @@ export interface SlackMessage {
   blocks?: Array<Record<string, unknown>>;
   attachments?: Array<Record<string, unknown>>;
   files?: SlackFile[];
+  // Set by `conversations read`, never by Slack: the text of the message's
+  // transcribed clips, and the thread's replies under --include-threads.
+  transcript?: string;
+  thread_replies?: SlackMessage[];
 }
 
 // Raw shape returned by Slack's undocumented drafts.list web-client method.
@@ -311,6 +323,11 @@ export interface ConversationReadOptions {
   oldest?: string;
   latest?: string;
   workspace?: string;
+  oldestFirst?: boolean;
+  since?: string;
+  includeThreads?: boolean;
+  includeTranscripts?: boolean;
+  output?: string;
 }
 
 export interface MessageSendOptions {

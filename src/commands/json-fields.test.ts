@@ -126,6 +126,7 @@ function stubClient(): unknown {
     get: (_target, prop) => {
       if (prop === 'then') return undefined;
       if (prop === 'workspaceHost') return 'acme.slack.com';
+      if (prop === 'workspaceUrl') return 'https://acme.slack.com';
       if (prop === 'authType') return 'browser';
       const answer = ANSWERS[prop as string];
       if (typeof answer === 'function') return async (...args: unknown[]) => answer(...args);
@@ -175,10 +176,11 @@ describe('--fields, in process', () => {
     stdout = '';
     const out = await run(['conversations', 'read', 'C0123456789', '--json', '--fields', 'ts,user,text']);
 
+    // Newest first, the order this build prints channel history in.
     expect(out.messages).toEqual([
-      { ts: '1712345678.000100', text: 'first' },
-      { ts: '1712345678.000200', user: 'U0123456789', text: 'second' },
       { ts: '1712345678.000300', user: 'U0123456789', text: 'third' },
+      { ts: '1712345678.000200', user: 'U0123456789', text: 'second' },
+      { ts: '1712345678.000100', text: 'first' },
     ]);
     expect(out.messages.map((m: any) => m.ts)).toEqual(full.messages.map((m: any) => m.ts));
     // The envelope is unchanged.
@@ -192,12 +194,17 @@ describe('--fields, in process', () => {
     await run(['conversations', 'read', 'C0123456789', '--json']);
     const parsed = JSON.parse(stdout);
     expect(stdout).toBe(`${JSON.stringify(parsed, null, 2)}\n`);
-    expect(parsed.messages[2]).toEqual({
+    expect(parsed.messages[0]).toEqual({
       ts: '1712345678.000300',
+      ts_iso: '2024-04-05T19:34:38Z',
       user: 'U0123456789',
+      user_name: 'Alice',
+      permalink: 'https://acme.slack.com/archives/C0123456789/p1712345678000300',
       text: 'third',
       type: 'message',
+      is_thread_parent: false,
       blocks: [{ type: 'rich_text' }],
+      thread_replies: null,
     });
   });
 

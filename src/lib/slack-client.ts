@@ -1471,6 +1471,12 @@ export class SlackClient {
     return extractSlackWorkspaceName(this.config.workspace_url);
   }
 
+  // The workspace origin (https://acme.slack.com), for building message links
+  // without an API call. Only browser auth stores one.
+  get workspaceUrl(): string | undefined {
+    return this.browserOrigin;
+  }
+
   // Which workspace and profile this client acts on, for a dry-run preview.
   // The profile key follows the stored-record rule: its profile name, else its
   // workspace ID. No credential is included.

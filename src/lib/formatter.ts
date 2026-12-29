@@ -386,6 +386,14 @@ export function formatMessage(
     });
   }
 
+  // Clip transcript, set by `conversations read` when Slack has one
+  if (msg.transcript) {
+    output += `${indentStr}  ${chalk.magenta('📹 Video Transcript:')}\n`;
+    msg.transcript.split('\n').forEach(line => {
+      output += `${indentStr}    ${chalk.italic(line)}\n`;
+    });
+  }
+
   // Reactions
   if (msg.reactions && msg.reactions.length > 0) {
     const reactionsStr = msg.reactions
@@ -407,12 +415,23 @@ export function formatMessage(
 export function formatConversationHistory(
   channelName: string,
   messages: SlackMessage[],
-  users: Map<string, SlackUser>
+  users: Map<string, SlackUser>,
+  includeThreads: boolean = false
 ): string {
   let output = chalk.bold(`💬 #${channelName} (${messages.length} messages)\n\n`);
 
   messages.forEach((msg, idx) => {
     output += formatMessage(msg, users);
+
+    // Replies fetched by --include-threads, indented under their parent
+    const replies = includeThreads ? msg.thread_replies ?? [] : [];
+    if (replies.length > 0) {
+      output += `  ${chalk.cyan(`↳ ${replies.length} ${replies.length === 1 ? 'reply' : 'replies'} in thread:`)}\n`;
+      replies.forEach(reply => {
+        output += '\n' + formatMessage(reply, users, 4);
+      });
+    }
+
     if (idx < messages.length - 1) {
       output += '\n';
     }

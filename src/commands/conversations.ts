@@ -16,6 +16,11 @@ import {
 import { markConversationRead, previousLastRead } from '../lib/mark-read.ts';
 import { processReadPage, resolveSelfIdentity } from '../lib/poll.ts';
 import { fetchThreadReplies } from '../lib/thread-parent.ts';
+import {
+  attachThreadReplies, attachTranscripts, DEFAULT_READ_LIMIT, fetchHistoryWindow, readJsonMessage, WINDOW_PAGE_SIZE,
+} from '../lib/conversation-read.ts';
+import { dateToSlackTs, parseSince } from '../lib/since.ts';
+import { writeOutputFile } from '../lib/output-file.ts';
 import { confirmWrite } from './usergroups.ts';
 import {
   normalizeTimestamp,
@@ -116,19 +121,26 @@ const HELP = {
     summary: 'Read channel history or one thread',
     fields: 'each item of messages',
     description:
-      'Read the recent messages of a channel, DM or group DM, oldest first, or up to --limit messages ' +
-      'of one thread (one page, parent included; has_more says when it was cut off). Use "conversations get" for a single message. Safe to poll: pass next_oldest back as --oldest.',
+      'Read the recent messages of a channel, DM or group DM, newest first (--oldest-first flips it), or up to ' +
+      '--limit messages of one thread (one page, in order, parent first; has_more says when it was cut off). ' +
+      'Use "conversations get" for a single message. Safe to poll: pass next_oldest back as --oldest.',
     examples: [
-      'slackcli conversations read C0123456789 --limit 20',
-      'slackcli conversations read general --limit 20 --json',
-      'slackcli conversations read C0123456789 --limit 50 --json --fields ts,user,text',
+      'slackcli conversations read C0123456789',
+      'slackcli conversations read general --limit 50 --json',
+      'slackcli conversations read C0123456789 --json --include-threads --output ./channel.json',
+      'slackcli conversations read C0123456789 --since 7d --json --include-threads',
+      'slackcli conversations read C0123456789 --since 2026-07-01 --oldest-first',
+      'slackcli conversations read C0123456789 --limit 50 --json --fields ts,user_name,text,permalink',
       'slackcli conversations read C0123456789 --thread-ts 1712345678.123456',
       'slackcli conversations read --permalink https://acme.slack.com/archives/C0123456789/p1712345678123456 --json',
       'slackcli conversations read C0123456789 --oldest 1712345678.123456 --exclude-self --json',
     ],
     json:
-      '{ channel_id, message_count, next_oldest, has_more, messages: [{ ts, thread_ts, user, text, type, ' +
-      'reply_count, reactions, bot_id, blocks, attachments, files? }], users: [{ id, name, real_name, email }] }.',
+      '{ channel_id, message_count, since?, next_oldest, has_more, messages: [{ ts, ts_iso, thread_ts, user, ' +
+      'user_name, permalink, text, type, reply_count, is_thread_parent, reactions, bot_id, blocks, attachments, ' +
+      'files?, transcript?, thread_replies }], users: [{ id, name, real_name, email }] }. files are Slack\'s ' +
+      'complete file objects (url_private_download, mp4, preview, transcription, ...): treat them as private. ' +
+      'thread_replies is null unless --include-threads fetched them; each reply has the same shape as a message.',
     notes: [
       'Give either <channel-id> (a channel ID, Slack URL or channel name), optionally with --thread-ts, or ' +
         '--permalink alone; combining --permalink with either is an error.',
@@ -136,6 +148,19 @@ const HELP = {
       '--permalink with a channel link reads the channel; with a message link it reads that message\'s thread ' +
         '(the parent thread when the link points at a reply, with or without ?thread_ts=). --thread-ts may also ' +
         'be a reply\'s timestamp; reading a reply\'s thread costs one extra Slack call.',
+      'Order: channel history prints newest first; --oldest-first prints it oldest first. A thread always ' +
+        'prints in order, parent first, and --oldest-first changes nothing there.',
+      '--limit defaults to 20. --since takes an ISO date or datetime (2026-07-01, 2026-07-01T12:00:00Z), a ' +
+        'duration (36h, 7d, 2w) or working days back (7wd, landing on UTC midnight). It sets --oldest, so the two ' +
+        'cannot be combined. With --since and no --limit, every page of the window is read (up to 5000 messages; ' +
+        'has_more is then true only if that cap cut it short).',
+      '--include-threads fetches the replies of every message that has them (one or more Slack calls per ' +
+        'thread) and puts them in thread_replies. A thread whose replies could not be fetched gets a warning on ' +
+        'stderr and thread_replies null, while reply_count still says how many there are: read it again with --thread-ts.',
+      'Transcripts of clips Slack has already transcribed are included as transcript (one download per clip); ' +
+        '--no-include-transcripts skips that. A clip with no transcript yet is left as is: "files transcript" generates one.',
+      '--output writes the result (JSON or text) to a file instead of stdout, replacing an existing file, and ' +
+        'prints the byte count on stderr. Unlike "files download" it never asks for confirmation.',
       'Timestamps (--thread-ts, --oldest, --latest): 1712345678.123456, p1712345678123456, 1712345678123456, ' +
         'or epoch seconds for --oldest/--latest.',
       'Only messages strictly newer than --oldest are shown. next_oldest is the newest ts Slack returned ' +
@@ -438,6 +463,25 @@ function isEnterpriseRestricted(err: any): boolean {
   return typeof err?.message === 'string' && err.message.includes('enterprise_is_restricted');
 }
 
+// `conversations read --limit`: a positive integer, refused before any Slack call.
+function parseReadLimit(value: string): number {
+  const limit = Number.parseInt(value, 10);
+  if (!/^\d+$/.test(String(value).trim()) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new InvalidInputError('--limit must be a positive integer');
+  }
+  return limit;
+}
+
+// Where a read starts: --since (a date, a duration or working days back) or a
+// raw --oldest timestamp. Both name the same bound, so only one may be given.
+function readRangeStart(options: { since?: string; oldest?: string }): string | undefined {
+  if (options.since !== undefined) {
+    if (options.oldest) throw new InvalidInputError('--since and --oldest are mutually exclusive');
+    return dateToSlackTs(parseSince(options.since));
+  }
+  return options.oldest ? normalizeTimestamp(options.oldest, '--oldest') : undefined;
+}
+
 export function createConversationsCommand(): Command {
   const conversations = describeCommand(new Command('conversations'), HELP.group);
 
@@ -537,13 +581,19 @@ export function createConversationsCommand(): Command {
     .option('--permalink <url>', 'Slack link; reads that channel, or that message\'s thread (replaces <channel-id> and --thread-ts)')
     .option('--exclude-replies', 'Exclude threaded replies (only top-level messages)', false)
     .option('--exclude-self', 'Exclude messages sent by the authenticated user or bot', false)
-    .option('--limit <number>', 'Number of messages to return', '100')
+    .option('--limit <number>', 'Number of messages to return', DEFAULT_READ_LIMIT)
+    .option('--oldest-first', 'Print channel history oldest first (default: newest first)', false)
     .option('--oldest <timestamp>', 'Start of time range, exclusive (Slack timestamp or epoch seconds)')
     .option('--latest <timestamp>', 'End of time range (Slack timestamp or epoch seconds)')
+    .option('--since <when>', 'Only messages newer than this: ISO date or datetime, duration (36h, 7d, 2w) or working days (7wd)')
+    .option('--include-threads', 'Fetch each thread\'s replies and include them inline', false)
+    .option('--include-transcripts', 'Include the transcripts of already-transcribed clips (default)', true)
+    .option('--no-include-transcripts', 'Leave clip transcripts out')
+    .option('--output <file>', 'Write the output to this file instead of stdout')
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output in JSON format (includes timestamps for replies)', false)
     .option(FIELDS_FLAG, FIELDS_DESCRIPTION)
-    .action(async (channelIdArg, options) => {
+    .action(async (channelIdArg, options, command: Command) => {
       const spinner = ora('Fetching messages...').start();
 
       try {
@@ -552,7 +602,8 @@ export function createConversationsCommand(): Command {
           { permalink: options.permalink, channelId: channelIdArg, threadTs: options.threadTs },
           { channel: '<channel-id>', timestamp: '--thread-ts' }
         );
-        const oldest = options.oldest ? normalizeTimestamp(options.oldest, '--oldest') : undefined;
+        const limit = parseReadLimit(options.limit);
+        const oldest = readRangeStart(options);
         const latest = options.latest ? normalizeTimestamp(options.latest, '--latest') : undefined;
 
         const client = await getAuthenticatedClient(options.workspace);
@@ -565,18 +616,19 @@ export function createConversationsCommand(): Command {
           // Fetch thread replies
           spinner.text = 'Fetching thread replies...';
           // A reply's ts reads the reply's whole thread, from its parent (#482).
-          response = await fetchThreadReplies(client, channelId, target.threadTs, {
-            limit: Number.parseInt(options.limit),
-            oldest,
-            latest,
-          });
+          response = await fetchThreadReplies(client, channelId, target.threadTs, { limit, oldest, latest });
         } else {
-          // Fetch conversation history
+          // Fetch conversation history. --since without an explicit --limit
+          // reads every page of the window, so the default page size never
+          // silently drops messages.
           spinner.text = 'Fetching conversation history...';
-          response = await client.getConversationHistory(channelId, {
-            limit: Number.parseInt(options.limit),
+          const paginate = Boolean(options.since) && command.getOptionValueSource('limit') !== 'cli';
+          response = await fetchHistoryWindow(client, channelId, {
+            limit: paginate ? WINDOW_PAGE_SIZE : limit,
             oldest,
             latest,
+            paginate,
+            onProgress: (text) => { spinner.text = text; },
           });
         }
 
@@ -591,13 +643,12 @@ export function createConversationsCommand(): Command {
         });
         const messages: SlackMessage[] = page.messages;
 
-        // Channel history returns newest first, so reverse to show oldest first.
-        // Thread replies already come in chronological order.
-        if (!target.threadTs) {
+        // Channel history arrives newest first and is shown that way unless
+        // --oldest-first. Thread replies always stay in chronological order.
+        if (!target.threadTs && options.oldestFirst) {
           messages.reverse();
         }
 
-        // Fetch user info for messages
         const userIds = new Set<string>();
         messages.forEach(msg => {
           if (msg.user) {
@@ -605,6 +656,22 @@ export function createConversationsCommand(): Command {
           }
         });
 
+        if (options.includeThreads) {
+          const replyAuthors = await attachThreadReplies(client, channelId, messages, {
+            onProgress: (text) => { spinner.text = text; },
+            onWarning: warning,
+          });
+          replyAuthors.forEach((id) => userIds.add(id));
+        }
+
+        if (options.includeTranscripts) {
+          await attachTranscripts(client, messages, {
+            onProgress: (text) => { spinner.text = text; },
+            onWarning: warning,
+          });
+        }
+
+        // Fetch user info for messages
         const users = new Map<string, SlackUser>();
         if (userIds.size > 0) {
           spinner.text = 'Fetching user information...';
@@ -616,45 +683,32 @@ export function createConversationsCommand(): Command {
 
         spinner.succeed(`Found ${messages.length} messages`);
 
-        // Output in JSON format if requested
+        let output: string;
         if (options.json) {
-          writeJson(applyFields('conversations read', {
+          const context = { channelId, workspaceUrl: client.workspaceUrl, users };
+          output = JSON.stringify(applyFields('conversations read', {
             channel_id: channelId,
             message_count: messages.length,
+            ...(options.since ? { since: { spec: options.since, oldest_ts: oldest } } : {}),
             next_oldest: page.nextOldest,
             has_more: page.hasMore,
-            messages: messages.map(msg => ({
-              ts: msg.ts,
-              thread_ts: msg.thread_ts,
-              user: msg.user,
-              text: msg.text,
-              type: msg.type,
-              reply_count: msg.reply_count,
-              reactions: msg.reactions,
-              bot_id: msg.bot_id,
-              blocks: msg.blocks,
-              attachments: msg.attachments,
-              ...(msg.files?.length ? { files: msg.files.map(f => ({
-                id: f.id,
-                name: f.name,
-                title: f.title,
-                mimetype: f.mimetype,
-                filetype: f.filetype,
-                size: f.size,
-                url_private: f.url_private,
-                permalink: f.permalink,
-                mode: f.mode,
-              })) } : {}),
-            })),
+            messages: messages.map(msg => readJsonMessage(msg, context)),
             users: Array.from(users.values()).map(u => ({
               id: u.id,
               name: u.name,
               real_name: u.real_name,
               email: u.profile?.email,
             })),
-          }, fields));
+          }, fields), null, 2);
         } else {
-          writeText('\n' + formatConversationHistory(channelId, messages, users));
+          output = '\n' + formatConversationHistory(channelId, messages, users, options.includeThreads);
+        }
+
+        if (options.output) {
+          const bytes = await writeOutputFile(options.output, output + '\n');
+          process.stderr.write(`Wrote ${bytes} bytes to ${options.output}\n`);
+        } else {
+          writeText(output);
         }
       } catch (err: any) {
         failCommand(err, { json: options.json, spinner, context: 'Failed to fetch messages' });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { readJsonMessage } from '../lib/conversation-read.ts';
 import type { SlackMessage } from './index.ts';
 
 describe('SlackMessage', () => {
@@ -214,59 +215,17 @@ describe('SlackMessage', () => {
   });
 
   describe('conversations read JSON mapping', () => {
-    // Helper that replicates the exact mapping from conversations.ts
+    // The mapping `conversations read --json` really uses. This build prints
+    // Slack's file objects whole (see FORK.md): agents act on fields such as
+    // url_private_download, mp4, preview and transcription.
     function mapMessageToJson(msg: SlackMessage) {
-      return {
-        ts: msg.ts,
-        thread_ts: msg.thread_ts,
-        user: msg.user,
-        text: msg.text,
-        type: msg.type,
-        reply_count: msg.reply_count,
-        reactions: msg.reactions,
-        bot_id: msg.bot_id,
-        blocks: msg.blocks,
-        attachments: msg.attachments,
-        ...(msg.files?.length ? { files: msg.files.map(f => ({
-          id: f.id,
-          name: f.name,
-          title: f.title,
-          mimetype: f.mimetype,
-          filetype: f.filetype,
-          size: f.size,
-          url_private: f.url_private,
-          permalink: f.permalink,
-          mode: f.mode,
-        })) } : {}),
-      };
+      return readJsonMessage(msg, { channelId: 'C0123456789', users: new Map() }) as {
+        files?: SlackMessage['files'];
+      } & Record<string, unknown>;
     }
 
-    it('includes selected file fields in JSON when message has files', () => {
-      const msg: SlackMessage = {
-        type: 'message',
-        user: 'U123',
-        text: 'See attached',
-        ts: '1234567890.000600',
-        files: [
-          {
-            id: 'F001',
-            name: 'report.pdf',
-            title: 'Quarterly Report',
-            mimetype: 'application/pdf',
-            filetype: 'pdf',
-            size: 2048000,
-            url_private: 'https://files.slack.com/files-pri/T0123/report.pdf',
-            url_private_download: 'https://files.slack.com/files-pri/T0123/download/report.pdf',
-            permalink: 'https://team.slack.com/files/U123/F001/report.pdf',
-            mode: 'hosted',
-          },
-        ],
-      };
-
-      const mapped = mapMessageToJson(msg);
-      expect(mapped.files).toBeDefined();
-      expect(mapped.files).toHaveLength(1);
-      expect(mapped.files![0]).toEqual({
+    it('keeps every field of a file in JSON when message has files', () => {
+      const file = {
         id: 'F001',
         name: 'report.pdf',
         title: 'Quarterly Report',
@@ -274,14 +233,26 @@ describe('SlackMessage', () => {
         filetype: 'pdf',
         size: 2048000,
         url_private: 'https://files.slack.com/files-pri/T0123/report.pdf',
+        url_private_download: 'https://files.slack.com/files-pri/T0123/download/report.pdf',
         permalink: 'https://team.slack.com/files/U123/F001/report.pdf',
         mode: 'hosted',
-      });
-      // url_private_download must NOT be included
-      expect((mapped.files![0] as any).url_private_download).toBeUndefined();
+      };
+      const msg: SlackMessage = {
+        type: 'message',
+        user: 'U123',
+        text: 'See attached',
+        ts: '1234567890.000600',
+        files: [file],
+      };
+
+      const mapped = mapMessageToJson(msg);
+      expect(mapped.files).toHaveLength(1);
+      expect(mapped.files![0]).toEqual(file);
+      // The download URL is what "files download" and scripts start from.
+      expect(mapped.files![0].url_private_download).toBe(file.url_private_download);
     });
 
-    it('omits files key from JSON when message has no files', () => {
+    it('omits files from the printed JSON when message has no files', () => {
       const msg: SlackMessage = {
         type: 'message',
         user: 'U456',
@@ -289,11 +260,11 @@ describe('SlackMessage', () => {
         ts: '1234567890.000700',
       };
 
-      const mapped = mapMessageToJson(msg);
-      expect('files' in mapped).toBe(false);
+      const printed = JSON.parse(JSON.stringify(mapMessageToJson(msg)));
+      expect('files' in printed).toBe(false);
     });
 
-    it('omits files key from JSON when files array is empty', () => {
+    it('keeps an empty files array as Slack sent it', () => {
       const msg: SlackMessage = {
         type: 'message',
         user: 'U789',
@@ -302,8 +273,7 @@ describe('SlackMessage', () => {
         files: [],
       };
 
-      const mapped = mapMessageToJson(msg);
-      expect('files' in mapped).toBe(false);
+      expect(mapMessageToJson(msg).files).toEqual([]);
     });
 
     it('maps multiple files correctly', () => {
