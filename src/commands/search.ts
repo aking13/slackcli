@@ -2,6 +2,7 @@ import { Command } from 'commander';
 import ora from 'ora';
 import { getAuthenticatedClient } from '../lib/auth.ts';
 import {
+  formatSearchFiles,
   formatSearchMessages,
   formatChannelSearchResults,
   formatPeopleSearchResults,
@@ -23,11 +24,39 @@ const EMPTY_RESULT_NOTE =
 // --help content, kept apart from the command chains below (#324).
 const HELP = {
   group: {
-    summary: 'Search messages, channels and people',
+    summary: 'Search messages, files, channels and people',
     description:
-      'Search messages (Slack search operators supported), or find channels and people by name. ' +
-      'Message search needs a user token (xoxp) or browser auth; channels and people work with ' +
+      'Search messages or files (Slack search operators supported), or find channels and people by name. ' +
+      'Message and file search need a user token (xoxp) or browser auth; channels and people work with ' +
       'any token but search differently by auth type.',
+  },
+  files: {
+    summary: 'Search files with Slack search operators',
+    fields: 'each item of matches',
+    description:
+      'Search the files you can see by name, title and content, one page at a time (Slack search.files). ' +
+      'Use "files list" instead to page through the files of one channel or user, newest first.',
+    examples: [
+      'slackcli search files "quarterly report"',
+      'slackcli search files "budget" --in finance --from alice --sort timestamp',
+      'slackcli search files "type:pdf after:2026-07-01" --limit 50 --page 2 --json',
+      'slackcli search files "roadmap" --json --fields id,name,filetype,permalink,url_private_download',
+    ],
+    json:
+      '{ query, total, page, pages, matches: [...] } - matches are Slack\'s raw file objects (id, name, title, ' +
+      'filetype, size, user, timestamp, channels, permalink, url_private_download, ...); query is the full query ' +
+      'sent to Slack, including any in:/from: operators appended from --in/--from. The URLs are private: treat ' +
+      'the output as private.',
+    notes: [
+      'Needs a user token (xoxp) or browser auth. A bot token (xoxb) fails: Slack allows ' +
+        'search.files for user tokens only.',
+      'The query takes Slack operators (in:, from:, before:, after:, on:, during:, type:). ' +
+        '--in and --from just append in:<channel> and from:<user> to it.',
+      'Sorted by relevance (score) by default; --sort timestamp --sort-dir desc gives the newest first.',
+      'Paged: when page < pages, rerun with --page <page + 1>. No match prints nothing on stdout, ' +
+        'even with --json (exit 0).',
+      'Pass a match\'s id to "files info", "files read", "files download" or "files transcript".',
+    ],
   },
   messages: {
     summary: 'Search messages with Slack search operators',
@@ -181,6 +210,75 @@ export function createSearchCommand(): Command {
         }
       } catch (err: any) {
         failCommand(err, { json: options.json, spinner, context: 'Failed to search messages' });
+      }
+    });
+
+  // Search files
+  describeCommand(search.command('files'), HELP.files)
+    .argument('[query]', 'Search query (supports Slack search operators). Optional when --in or --from is given.')
+    .option('--in <channel>', 'Filter by channel name (appends in:<channel> to the query)')
+    .option('--from <user>', 'Filter by username (appends from:<user> to the query)')
+    .option('--limit <number>', 'Number of results per page', '20')
+    .option('--page <number>', 'Page number (1-based)', '1')
+    .option('--sort <field>', 'Sort by: score or timestamp', 'score')
+    .option('--sort-dir <dir>', 'Sort direction: asc or desc', 'desc')
+    .option('--workspace <id|name>', 'Workspace to use')
+    .option('--json', 'Output in JSON format', false)
+    .option(FIELDS_FLAG, FIELDS_DESCRIPTION)
+    .action(async (query, options) => {
+      // The query is built as for `search messages`: the positional term plus
+      // the in:/from: operators the filter flags stand for.
+      const parts: string[] = [];
+      const term = query?.trim();
+      if (term) parts.push(term);
+      if (options.in) parts.push(`in:${options.in}`);
+      if (options.from) parts.push(`from:${options.from}`);
+      const fullQuery = parts.join(' ');
+
+      if (!fullQuery) {
+        failCommand(
+          new InvalidInputError('provide a search query, or at least one of --in / --from'),
+          { json: options.json, context: 'Invalid input' },
+        );
+        return;
+      }
+
+      const spinner = ora(`Searching files for "${fullQuery}"...`).start();
+
+      try {
+        const fields = fieldsOption(options);
+        const client = await getAuthenticatedClient(options.workspace);
+
+        const response = await client.searchFiles(fullQuery, {
+          count: Number.parseInt(options.limit),
+          page: Number.parseInt(options.page),
+          sort: options.sort,
+          sort_dir: options.sortDir,
+        });
+
+        const matches = response.files?.matches || [];
+        const total = response.files?.total || 0;
+
+        if (matches.length === 0) {
+          spinner.succeed('No files found');
+          return;
+        }
+
+        spinner.succeed(`Found ${total} files (showing ${matches.length})`);
+
+        // search.files reports its position as `paging` (older) or `pagination`.
+        const page = response.files?.pagination?.page ?? response.files?.paging?.page ?? 1;
+        const pages = response.files?.pagination?.page_count ?? response.files?.paging?.pages ?? 1;
+
+        if (options.json) {
+          writeJson(applyFields('search files', { query: fullQuery, total, page, pages, matches }, fields));
+          return;
+        }
+
+        writeText('\n' + formatSearchFiles(fullQuery, matches, total));
+        writeText(formatPaginationHint(page, pages));
+      } catch (err: any) {
+        failCommand(err, { json: options.json, spinner, context: 'Failed to search files' });
       }
     });
 

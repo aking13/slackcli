@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { resolveOutputPath } from './output-path.ts';
+import { resolveOutputDir, resolveOutputPath } from './output-path.ts';
 
 // A realpath()'d sandbox: /tmp is itself a symlink on some platforms, and the
 // point of these tests is that the check compares canonical paths.
@@ -115,5 +115,61 @@ describe('resolveOutputPath', () => {
     expect(resolveOutputPath('report.pdf').resolved)
       .toBe(resolve(realpathSync(process.cwd()), 'report.pdf'));
     expect(resolveOutputPath('report.pdf').outside).toBe(false);
+  });
+});
+
+describe('resolveOutputDir', () => {
+  it('accepts a directory in the working directory, existing or not', () => {
+    expect(resolveOutputDir('nested', workdir)).toEqual({
+      resolved: join(workdir, 'nested'), real: join(workdir, 'nested'), outside: false,
+    });
+    expect(resolveOutputDir('./downloads', workdir).outside).toBe(false);
+    expect(resolveOutputDir('missing/deeper', workdir).outside).toBe(false);
+  });
+
+  it('accepts the working directory itself: files are written beneath it', () => {
+    expect(resolveOutputDir('.', workdir).outside).toBe(false);
+    expect(resolveOutputDir(workdir, workdir).outside).toBe(false);
+  });
+
+  it('flags a traversal, an outside absolute path and a look-alike sibling', () => {
+    expect(resolveOutputDir('../outside', workdir).outside).toBe(true);
+    expect(resolveOutputDir(join(sandbox, 'outside'), workdir).outside).toBe(true);
+    expect(resolveOutputDir('../workdir-evil', workdir).outside).toBe(true);
+  });
+
+  it('flags a directory that is itself a symlink pointing outside', () => {
+    // resolveOutputPath() looks at the parent only, which is enough for a file
+    // but not for a directory that files are then written into.
+    const link = join(workdir, 'downloads-link');
+    symlinkSync(join(sandbox, 'outside'), link, 'dir');
+    try {
+      const target = resolveOutputDir('downloads-link', workdir);
+      expect(target.resolved).toBe(link);
+      expect(target.real).toBe(join(sandbox, 'outside'));
+      expect(target.outside).toBe(true);
+    } finally {
+      rmSync(link, { force: true });
+    }
+  });
+
+  it('flags a new directory under a symlink pointing outside', () => {
+    const link = join(workdir, 'escape-dir');
+    symlinkSync(join(sandbox, 'outside'), link, 'dir');
+    try {
+      expect(resolveOutputDir('escape-dir/new', workdir).outside).toBe(true);
+    } finally {
+      rmSync(link, { force: true });
+    }
+  });
+
+  it('accepts a symlink pointing back inside', () => {
+    const link = join(workdir, 'inner-dir-link');
+    symlinkSync(join(workdir, 'nested'), link, 'dir');
+    try {
+      expect(resolveOutputDir('inner-dir-link', workdir)).toMatchObject({ real: join(workdir, 'nested'), outside: false });
+    } finally {
+      rmSync(link, { force: true });
+    }
   });
 });

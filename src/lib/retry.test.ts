@@ -72,6 +72,13 @@ describe('isReadMethod', () => {
     }
   });
 
+  it('retries a file search but never a transcription request', () => {
+    expect(isReadMethod('search.files')).toBe(true);
+    expect(isReadMethod('files.list')).toBe(true);
+    // files.retranscribe starts work in Slack: an ambiguous failure is not repeated.
+    expect(isReadMethod('files.retranscribe')).toBe(false);
+  });
+
   it('holds no method that changes state', () => {
     const writeVerbs = /\.(post|update|create|delete|add|remove|invite|kick|join|leave|open|enable|disable|complete|getUpload)/i;
     expect([...READ_METHODS].filter((m) => writeVerbs.test(m))).toEqual([]);

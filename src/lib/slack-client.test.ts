@@ -74,6 +74,10 @@ class TestSlackClient extends SlackClient {
       return { ok: true, drafts: [], files: [], has_more: false };
     }
 
+    if (method === 'files.list' || method === 'search.files' || method === 'files.retranscribe') {
+      return { ok: true };
+    }
+
     if (method === 'drafts.create') {
       return { ok: true, draft: { id: 'Dr123' } };
     }
@@ -896,6 +900,37 @@ describe('SlackClient.createDraft', () => {
     expect(JSON.parse(String(client.calls[1]?.params.destinations))).toEqual([
       { channel_id: 'C123', thread_ts: '1712345678.123456', broadcast: false },
     ]);
+  });
+});
+
+describe('SlackClient file listing, search and transcription (fork)', () => {
+  it('lists files with only the filters given', async () => {
+    const client = new TestSlackClient();
+
+    await client.listFiles({ channel: 'C123', types: 'images,pdfs', count: 50, page: 2 });
+    await client.listFiles();
+
+    expect(client.calls[0]).toEqual({ method: 'files.list', params: { channel: 'C123', types: 'images,pdfs', count: 50, page: 2 } });
+    expect(client.calls[1]).toEqual({ method: 'files.list', params: {} });
+  });
+
+  it('searches files with the query, paging and sort', async () => {
+    const client = new TestSlackClient();
+
+    await client.searchFiles('report in:finance', { count: 20, page: 3, sort: 'timestamp', sort_dir: 'asc' });
+
+    expect(client.calls[0]).toEqual({
+      method: 'search.files',
+      params: { query: 'report in:finance', count: 20, page: 3, sort: 'timestamp', sort_dir: 'asc' },
+    });
+  });
+
+  it('asks Slack to transcribe a clip by file_id', async () => {
+    const client = new TestSlackClient();
+
+    await client.retranscribeFile('F123');
+
+    expect(client.calls[0]).toEqual({ method: 'files.retranscribe', params: { file_id: 'F123' } });
   });
 });
 

@@ -1,27 +1,60 @@
 import { Command } from 'commander';
-import ora from 'ora';
-import { open, rm } from 'node:fs/promises';
+import ora, { type Ora } from 'ora';
+import { mkdir, open, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { getAuthenticatedClient } from '../lib/auth.ts';
 import { isAuthPage } from '../lib/canvas-parser.ts';
-import { error, formatFileSize, warning, writeJson, writeText } from '../lib/formatter.ts';
+import { error, formatFileList, formatFileSize, formatPaginationHint, warning, writeJson, writeText } from '../lib/formatter.ts';
 import { applyFields, fieldsOption, FIELDS_DESCRIPTION, FIELDS_FLAG } from '../lib/json-fields.ts';
-import { resolveOutputPath } from '../lib/output-path.ts';
-import { normalizeIdentifier, workspaceMismatchWarning, workspaceOf } from '../lib/slack-url-parser.ts';
+import { resolveIdentifier } from '../lib/name-resolver.ts';
+import { resolveOutputDir, resolveOutputPath } from '../lib/output-path.ts';
+import { normalizeIdentifier, normalizeTimestamp, workspaceMismatchWarning, workspaceOf } from '../lib/slack-url-parser.ts';
 import type { SlackClient } from '../lib/slack-client.ts';
-import type { SlackFile } from '../types/index.ts';
+import type { SlackFile, SlackUser } from '../types/index.ts';
 import { describeCommand, type CommandHelp } from '../lib/help.ts';
 import { confirmWrite } from './usergroups.ts';
 import { failCommand } from '../lib/command-errors.ts';
 import { CliError, InvalidInputError, NotFoundError } from '../lib/cli-errors.ts';
 import { parseTranscriptFormat, parseWebVtt, transcriptText, transcriptUrl } from '../lib/transcript.ts';
+import {
+  DEFAULT_TRANSCRIPT_TIMEOUT_SECONDS,
+  ensureTranscript,
+  fileIdFromMessage,
+  parseTranscriptTimeout,
+} from '../lib/transcript-generate.ts';
 
 // --help content, kept apart from the command chains below (#324).
 const HELP = {
   group: {
-    summary: 'Inspect, read and download Slack files',
+    summary: 'List, inspect, read and download Slack files',
     description:
-      'Show a file\'s metadata, print a textual file or a clip\'s transcript, or download the original bytes. ' +
-      'Every command takes a file ID (F...) or a Slack file URL. For canvases, "slackcli canvas read" converts to Markdown.',
+      'List the files of a channel, a user or the workspace, show a file\'s metadata, print a textual file or a ' +
+      'clip\'s transcript, or download the original bytes of one file or of a channel\'s files. ' +
+      'The single-file commands take a file ID (F...) or a Slack file URL. For canvases, "slackcli canvas read" converts to Markdown.',
+  },
+  list: {
+    summary: 'List files by channel, user or type',
+    fields: 'each item of files',
+    description:
+      'List files newest first, one page at a time (Slack files.list): everything you can see, or only the files ' +
+      'shared in one channel with --channel, uploaded by one user with --user, or of some types with --types. ' +
+      'Use "search files" to find files by name or content.',
+    examples: [
+      'slackcli files list --channel C0123456789',
+      'slackcli files list --channel general --types images,pdfs --limit 50',
+      'slackcli files list --user U0123456789 --page 2 --json',
+      'slackcli files list --channel C0123456789 --json --fields id,name,filetype,size,url_private_download',
+    ],
+    json:
+      '{ file_count, paging: { count, total, page, pages }, files: [...] } - each file is the complete Slack file ' +
+      'object (id, name, title, filetype, size, created, user, url_private_download, ...) plus user_name, the ' +
+      'uploader\'s name or null. The URLs are private: treat the output as private.',
+    notes: [
+      '--channel takes a channel ID, a Slack URL or a channel name; --user takes a user ID, a Slack URL, a @handle or an email.',
+      '--types is Slack\'s comma-separated filter: all, spaces, snippets, images, videos, gdocs, zips, pdfs.',
+      'Paged: when paging.page < paging.pages, rerun with --page <page + 1>. --limit is the page size (1-1000).',
+      'No file prints nothing on stdout, even with --json (exit 0).',
+    ],
   },
   info: {
     summary: 'Show metadata for a Slack file',
@@ -58,18 +91,30 @@ const HELP = {
     fields: 'each item of cues',
     description:
       'Print the full transcript Slack made of an audio or video clip (files info shows only a preview). ' +
+      'A clip Slack has not transcribed yet is sent for transcription and waited for, unless --no-generate is given. ' +
       'By default it prints the text, one cue per line; --format vtt prints Slack\'s WebVTT file unchanged. ' +
-      'A clip Slack is still transcribing, could not transcribe, or has no transcript for fails instead of printing nothing.',
+      'A clip Slack is still transcribing when the wait ends, could not transcribe, or has no transcript for fails instead of printing nothing.',
     examples: [
       'slackcli files transcript F0123456789',
       'slackcli files transcript F0123456789 --format vtt',
+      'slackcli files transcript F0123456789 --no-generate',
+      'slackcli files transcript F0123456789 --timeout 300 --json',
+      'slackcli files transcript --channel C0123456789 --ts 1712345678.123456',
+      'slackcli files transcript --channel C0123456789 --ts 1712345679.000200 --thread-ts 1712345678.123456 --json',
       'slackcli files transcript https://acme.slack.com/files/U0123456789/F0123456789/clip.mp4 --json',
     ],
     json:
       '{ id, name, locale, status, cues: [{ start, end, text }], text } - start and end as written in the WebVTT file, ' +
       'text is the cues\' text joined by newlines.',
     notes: [
-      '<file-id-or-url> takes a file ID (F...) or a Slack file URL.',
+      '[file-id-or-url] takes a file ID (F...) or a Slack file URL. Instead of it, --channel with --ts names the ' +
+        'message the clip is attached to; a thread reply also needs --thread-ts, its parent\'s timestamp. ' +
+        'Only that exact message is used, and of several files on it, the video.',
+      '--channel takes a channel ID, a Slack URL or a channel name; --ts and --thread-ts take 1234567890.123456 or p1234567890123456.',
+      'Generating asks Slack to transcribe the clip (files.retranscribe, what the "Generate transcript" button does), ' +
+        'so the transcript then exists for everyone who can see the clip. It polls every 4 seconds for up to ' +
+        '--timeout seconds (default 120); transcription continues in Slack after a timeout, so running the command again picks it up. ' +
+        '--no-generate only reads a transcript that already exists and changes nothing in Slack.',
       'The transcript download is capped at 10 MB. --format vtt cannot be combined with --json.',
     ],
   },
@@ -88,6 +133,32 @@ const HELP = {
       'The confirmation applies only when --output resolves outside the current directory ' +
         '(../, an absolute path outside it, or a symlink out); a path inside it downloads with no prompt.',
       '<file-id-or-url> takes a file ID (F...) or a Slack file URL.',
+    ],
+  },
+  downloadAll: {
+    summary: 'Download the files shared in a channel',
+    description:
+      'Download the newest files of a channel into a directory, original bytes, one file each (Slack files.list, ' +
+      'then one download per file). It never overwrites: a name already in the directory gets a _1, _2, ... suffix.',
+    examples: [
+      'slackcli files download-all --channel C0123456789',
+      'slackcli files download-all --channel general --types images,pdfs --limit 20 --output ./channel-files',
+      'slackcli files download-all --channel C0123456789 --output /tmp/channel-files --yes --json',
+    ],
+    json:
+      '{ channel_id, output_dir, downloaded_count, failed_count, skipped_count, files: [{ id, name, status, path?, bytes?, reason? }] } - ' +
+      'status is downloaded, failed or skipped; path and bytes for a downloaded file, reason otherwise.',
+    confirms: true,
+    notes: [
+      '--channel takes a channel ID, a Slack URL or a channel name. --types is Slack\'s comma-separated filter: ' +
+        'all, spaces, snippets, images, videos, gdocs, zips, pdfs.',
+      '--output defaults to ./downloads and is created when missing. The confirmation applies only when it ' +
+        'resolves outside the current directory (../, an absolute path outside it, or a symlink out).',
+      '--limit (default 100, 1-1000) is how many of the newest files to take. Deleted files, files stored outside ' +
+        'Slack (Google Drive and the like) and files without a download URL are skipped.',
+      'Files are written owner-only (0600), under the name Slack has for them with any path separator replaced.',
+      'A file that fails to download does not stop the others; the command then exits 1 after its summary.',
+      'No file in the channel prints nothing on stdout, even with --json (exit 0).',
     ],
   },
 } satisfies Record<string, CommandHelp>;
@@ -251,8 +322,216 @@ export async function confirmedOutputPath(
   return null;
 }
 
+// The same gate for `files download-all --output <dir>`: a directory inside the
+// working directory needs no confirmation, one outside it does.
+export async function confirmedOutputDir(
+  rawOutput: string,
+  assumeYes: boolean,
+  json = false,
+): Promise<string | null> {
+  const target = resolveOutputDir(rawOutput);
+  if (!target.outside) return target.resolved;
+
+  const symlinkNote = target.real === target.resolved ? '' : ` (real path: ${target.real})`;
+  warning(`--output points outside the current directory: ${target.resolved}${symlinkNote}`);
+
+  if (await confirmWrite(`Write the downloaded files to ${target.resolved}?`, assumeYes, json)) {
+    return target.resolved;
+  }
+  return null;
+}
+
+// --limit of a files.list call: a page size Slack accepts.
+function parseFileLimit(value: string): number {
+  const limit = Number(value);
+  if (!/^\d+$/.test(value.trim()) || limit < 1 || limit > 1000) {
+    throw new InvalidInputError('--limit must be a number between 1 and 1000');
+  }
+  return limit;
+}
+
+function parsePage(value: string): number {
+  const page = Number(value);
+  if (!/^\d+$/.test(value.trim()) || page < 1) {
+    throw new InvalidInputError('--page must be a positive integer');
+  }
+  return page;
+}
+
+// --channel takes a channel ID, a link or a channel name; only a name is looked up.
+async function resolveChannelOption(
+  client: SlackClient,
+  raw: string | undefined,
+  id: string | undefined,
+  spinner: Ora,
+): Promise<string | undefined> {
+  if (raw === undefined || id === undefined) return undefined;
+  return resolveIdentifier(client, raw, id, 'channel', '--channel', {
+    onProgress: (text) => { spinner.text = text; },
+  });
+}
+
+/**
+ * The name a downloaded file gets on disk. Slack's name for the file, with
+ * anything that could leave the output directory or confuse a terminal
+ * replaced; a name that is empty or only dots falls back to the file ID.
+ */
+export function localFileName(file: SlackFile): string {
+  const fallback = `${file.id}.${file.filetype || 'bin'}`;
+  // Path separators and control characters, on any platform.
+  // eslint-disable-next-line no-control-regex
+  const cleaned = (file.name || fallback).replace(/[/\\\u0000-\u001f\u007f]/g, '_').trim();
+  return /^\.*$/.test(cleaned) ? fallback : cleaned;
+}
+
+// `name`, then `name_1`, `name_2`, ... before the extension.
+function numberedName(name: string, counter: number): string {
+  if (counter === 0) return name;
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? `${name.slice(0, dot)}_${counter}${name.slice(dot)}` : `${name}_${counter}`;
+}
+
+// Why a listed file cannot be downloaded, or null when it can.
+function skipReason(file: SlackFile): string | null {
+  if (file.mode === 'tombstone') return 'deleted';
+  if (file.is_external || file.mode === 'external') return 'stored outside Slack';
+  if (!(file.url_private_download || file.url_private)) return 'no download URL';
+  return null;
+}
+
+export interface DownloadAllEntry {
+  id: string;
+  name: string;
+  status: 'downloaded' | 'failed' | 'skipped';
+  path?: string;
+  bytes?: number;
+  reason?: string;
+}
+
+/**
+ * Download each file into `dir`, never overwriting: the file is created
+ * exclusively, and a name that exists gets the next numeric suffix. One
+ * file's failure is recorded and the rest continue.
+ */
+export async function downloadFilesTo(
+  client: Pick<SlackClient, 'fetchFile'>,
+  fileList: SlackFile[],
+  dir: string,
+  onProgress?: (text: string) => void,
+): Promise<DownloadAllEntry[]> {
+  const entries: DownloadAllEntry[] = [];
+
+  for (const file of fileList) {
+    const name = localFileName(file);
+    const reason = skipReason(file);
+    if (reason) {
+      entries.push({ id: file.id, name, status: 'skipped', reason });
+      continue;
+    }
+
+    onProgress?.(`Downloading ${name}...`);
+    try {
+      const response = await client.fetchFile(fileDownloadUrl(file));
+      if (await isAuthenticationResponse(response, file)) {
+        await response.body?.cancel();
+        throw new CliError('auth_failed', 'The downloaded content is a Slack sign-in page. Your token may have expired.');
+      }
+
+      // writeResponseToFile() creates the file exclusively before it reads the
+      // body, so a taken name fails with the response untouched: try the next.
+      let written: { path: string; bytes: number } | undefined;
+      for (let counter = 0; !written; counter += 1) {
+        const path = join(dir, numberedName(name, counter));
+        try {
+          written = { path, bytes: await writeResponseToFile(response, path) };
+        } catch (err: any) {
+          if (err?.code !== 'EEXIST') {
+            await response.body?.cancel().catch(() => {});
+            throw err;
+          }
+        }
+      }
+      entries.push({ id: file.id, name, status: 'downloaded', ...written });
+    } catch (err: any) {
+      entries.push({ id: file.id, name, status: 'failed', reason: err?.message || String(err) });
+    }
+  }
+
+  return entries;
+}
+
 export function createFilesCommand(): Command {
   const files = describeCommand(new Command('files'), HELP.group);
+
+  describeCommand(files.command('list'), HELP.list)
+    .option('--channel <id>', 'Channel ID, URL or name whose files to list')
+    .option('--user <id>', 'User ID, URL, @handle or email whose files to list')
+    .option('--types <types>', 'File types, comma-separated: all, spaces, snippets, images, videos, gdocs, zips, pdfs')
+    .option('--limit <number>', 'Number of files per page', '100')
+    .option('--page <number>', 'Page number (1-based)', '1')
+    .option('--workspace <id|name>', 'Workspace to use')
+    .option('--json', 'Output in JSON format', false)
+    .option(FIELDS_FLAG, FIELDS_DESCRIPTION)
+    .action(async (options) => {
+      const spinner = ora('Fetching files...').start();
+
+      try {
+        const fields = fieldsOption(options);
+        const limit = parseFileLimit(options.limit);
+        const page = parsePage(options.page);
+        const channelInput = options.channel ? normalizeIdentifier(options.channel, 'channel', '--channel') : undefined;
+        const userInput = options.user ? normalizeIdentifier(options.user, 'user', '--user') : undefined;
+
+        const client = await getAuthenticatedClient(options.workspace);
+        warnOnWorkspaceMismatch(client, workspaceOf(options.channel) ?? workspaceOf(options.user));
+        const channel = await resolveChannelOption(client, options.channel, channelInput, spinner);
+        const user = options.user === undefined || userInput === undefined
+          ? undefined
+          : await resolveIdentifier(client, options.user, userInput, 'user', '--user', {
+            onProgress: (text) => { spinner.text = text; },
+          });
+
+        spinner.text = 'Fetching files...';
+        const response = await client.listFiles({ channel, user, types: options.types, count: limit, page });
+        const fileList: SlackFile[] = response.files || [];
+
+        if (fileList.length === 0) {
+          spinner.succeed('No files found');
+          return;
+        }
+
+        const users = new Map<string, SlackUser>();
+        const userIds = [...new Set(fileList.flatMap((file) => (file.user ? [file.user] : [])))];
+        if (userIds.length > 0) {
+          spinner.text = 'Fetching user information...';
+          const usersResponse = await client.getUsersInfo(userIds);
+          usersResponse.users?.forEach((found: SlackUser) => { users.set(found.id, found); });
+        }
+
+        spinner.succeed(`Found ${fileList.length} files`);
+
+        if (options.json) {
+          writeJson(applyFields('files list', {
+            file_count: fileList.length,
+            paging: response.paging,
+            files: fileList.map((file) => ({
+              ...file,
+              user_name: file.user ? users.get(file.user)?.real_name ?? users.get(file.user)?.name ?? null : null,
+            })),
+          }, fields));
+          return;
+        }
+
+        writeText('\n' + formatFileList(fileList, users));
+        if (response.paging) {
+          const { page: current, pages, total } = response.paging;
+          writeText(`  ${total} files in total.`);
+          writeText(formatPaginationHint(current, pages));
+        }
+      } catch (err: any) {
+        failCommand(err, { json: options.json, spinner, context: 'Failed to list files' });
+      }
+    });
 
   describeCommand(files.command('info'), HELP.info)
     .argument('<file-id-or-url>', 'Slack file ID or URL')
@@ -331,21 +610,60 @@ export function createFilesCommand(): Command {
     });
 
   describeCommand(files.command('transcript'), HELP.transcript)
-    .argument('<file-id-or-url>', 'Slack file ID or URL')
+    .argument('[file-id-or-url]', 'Slack file ID or URL (or use --channel with --ts)')
+    .option('--channel <id>', 'Channel ID, URL or name of the message the clip is attached to (with --ts)')
+    .option('--ts <timestamp>', 'Timestamp of the message the clip is attached to (with --channel)')
+    .option('--thread-ts <timestamp>', 'Parent timestamp, when that message is a thread reply')
+    .option('--no-generate', 'Only read an existing transcript; never ask Slack to transcribe')
+    .option('--timeout <seconds>', 'How long to wait for Slack to transcribe', DEFAULT_TRANSCRIPT_TIMEOUT_SECONDS)
     .option('--format <format>', 'Output format without --json: text or vtt', 'text')
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output in JSON format', false)
     .option(FIELDS_FLAG, FIELDS_DESCRIPTION)
-    .action(async (input, options) => {
+    .action(async (input: string | undefined, options) => {
       const spinner = ora('Fetching file metadata...').start();
 
       try {
         const fields = fieldsOption(options);
         const format = parseTranscriptFormat(options.format, options.json);
-        const fileId = normalizeIdentifier(input, 'file', '<file-id-or-url>');
+        const timeoutMs = parseTranscriptTimeout(options.timeout);
+
+        // One way to name the clip: the file itself, or the message it is on.
+        const byMessage = options.channel !== undefined || options.ts !== undefined || options.threadTs !== undefined;
+        if (input !== undefined && byMessage) {
+          throw new InvalidInputError('Give a file ID or URL, or --channel with --ts, not both');
+        }
+        if (input === undefined && !(options.channel !== undefined && options.ts !== undefined)) {
+          throw new InvalidInputError(
+            'Give a file ID or URL, or --channel <id> --ts <timestamp> [--thread-ts <timestamp>] for the message the clip is attached to',
+          );
+        }
+        const directId = input === undefined ? undefined : normalizeIdentifier(input, 'file', '<file-id-or-url>');
+        const channelInput = options.channel === undefined ? undefined : normalizeIdentifier(options.channel, 'channel', '--channel');
+        const ts = options.ts === undefined ? undefined : normalizeTimestamp(options.ts, '--ts');
+        const threadTs = options.threadTs === undefined ? undefined : normalizeTimestamp(options.threadTs, '--thread-ts');
+
         const client = await getAuthenticatedClient(options.workspace);
-        warnOnWorkspaceMismatch(client, workspaceOf(input));
-        const file = fileFromResponse(await client.getFileInfo(fileId));
+        warnOnWorkspaceMismatch(client, workspaceOf(input) ?? workspaceOf(options.channel));
+
+        let fileId = directId;
+        if (fileId === undefined) {
+          const channelId = await resolveChannelOption(client, options.channel, channelInput, spinner);
+          spinner.text = 'Finding the message\'s file...';
+          fileId = await fileIdFromMessage(client, channelId!, ts!, threadTs);
+          spinner.text = 'Fetching file metadata...';
+        }
+
+        const found = fileFromResponse(await client.getFileInfo(fileId));
+        const file = await ensureTranscript(client, found, {
+          generate: options.generate !== false,
+          timeoutMs,
+          onStatus: (status) => {
+            spinner.text = status === 'requesting'
+              ? 'Asking Slack to transcribe the clip...'
+              : `Waiting for Slack to transcribe the clip (status: ${status})...`;
+          },
+        });
         const url = transcriptUrl(file);
 
         spinner.text = 'Downloading transcript...';
@@ -415,6 +733,80 @@ export function createFilesCommand(): Command {
           error(err.message);
         }
         process.exit(1);
+      }
+    });
+
+  describeCommand(files.command('download-all'), HELP.downloadAll)
+    .requiredOption('--channel <id>', 'Channel ID, URL or name whose files to download')
+    .option('--output <dir>', 'Directory for the downloaded files', './downloads')
+    .option('--types <types>', 'File types, comma-separated: all, spaces, snippets, images, videos, gdocs, zips, pdfs')
+    .option('--limit <number>', 'Maximum number of files to download, newest first', '100')
+    .option('--workspace <id|name>', 'Workspace to use')
+    .option('--json', 'Output the result of each file as JSON', false)
+    .option(
+      '--yes',
+      'Skip the confirmation prompt for an output directory outside the current directory '
+        + '(required when stdin is not a TTY)',
+      false,
+    )
+    .action(async (options) => {
+      // Gate before the spinner and before any Slack call, as files download does.
+      const outputDir = await confirmedOutputDir(options.output, options.yes, options.json);
+      if (outputDir === null) {
+        process.exitCode = 1;
+        return;
+      }
+
+      const spinner = ora('Fetching file list...').start();
+
+      try {
+        const limit = parseFileLimit(options.limit);
+        const channelInput = normalizeIdentifier(options.channel, 'channel', '--channel');
+        const client = await getAuthenticatedClient(options.workspace);
+        warnOnWorkspaceMismatch(client, workspaceOf(options.channel));
+        const channelId = (await resolveChannelOption(client, options.channel, channelInput, spinner))!;
+
+        spinner.text = 'Fetching file list...';
+        const response = await client.listFiles({ channel: channelId, types: options.types, count: limit });
+        const fileList: SlackFile[] = response.files || [];
+
+        if (fileList.length === 0) {
+          spinner.succeed('No files found in this channel');
+          return;
+        }
+
+        await mkdir(outputDir, { recursive: true });
+        const entries = await downloadFilesTo(client, fileList, outputDir, (text) => { spinner.text = text; });
+        const count = (status: DownloadAllEntry['status']) => entries.filter((entry) => entry.status === status).length;
+        const downloaded = count('downloaded');
+        const failed = count('failed');
+        const skipped = count('skipped');
+
+        const summary = `Downloaded ${downloaded} of ${fileList.length} files to ${options.output}`;
+        if (failed > 0) spinner.warn(summary); else spinner.succeed(summary);
+
+        if (options.json) {
+          writeJson({
+            channel_id: channelId,
+            output_dir: outputDir,
+            downloaded_count: downloaded,
+            failed_count: failed,
+            skipped_count: skipped,
+            files: entries,
+          });
+        } else {
+          for (const entry of entries) {
+            if (entry.status === 'downloaded') {
+              writeText(`  ${entry.path} (${formatFileSize(entry.bytes ?? 0)})`);
+            } else {
+              warning(`${entry.status === 'failed' ? 'Failed' : 'Skipped'}: ${entry.name} (${entry.reason})`);
+            }
+          }
+        }
+        // A partial result is still printed, but the command did not do all it was asked.
+        if (failed > 0) process.exitCode = 1;
+      } catch (err: any) {
+        failCommand(err, { json: options.json, spinner, context: 'Failed to download files' });
       }
     });
 

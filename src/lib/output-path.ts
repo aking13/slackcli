@@ -55,3 +55,19 @@ export function resolveOutputPath(outputPath: string, cwd: string = process.cwd(
 
   return { resolved, real, outside };
 }
+
+// The same decision for an output *directory* (`files download-all --output`).
+// A directory that already exists is resolved through symlinks itself, since
+// files are written beneath it; one that does not exist yet is judged by its
+// parent, like a file. The working directory itself counts as inside.
+export function resolveOutputDir(outputDir: string, cwd: string = process.cwd()): OutputPathTarget {
+  const container = canonical(resolve(cwd));
+  const resolved = resolve(container, outputDir);
+  const existing = canonical(resolved);
+  const real = existing !== resolved
+    ? existing
+    : resolve(canonical(dirname(resolved)), basename(resolved));
+  const outside = real !== container && !real.startsWith(container + sep);
+
+  return { resolved, real, outside };
+}

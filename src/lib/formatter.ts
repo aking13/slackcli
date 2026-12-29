@@ -1,10 +1,28 @@
 import chalk from 'chalk';
 import type {
-  SlackCanvas, SlackChannel, SlackMessage, SlackUser, WorkspaceConfig,
-  SavedItem, SearchMatch, ChannelSearchResult, PeopleSearchResult, UnreadChannel, UnreadThread, UnreadThreads,
-  SlackTeam, SlackUsergroup, UsergroupMember,
-  CustomEmoji, DraftSummary, IdentityResult, ProfileCheck, ScheduledMessageSummary,
-  DryRunPreview, DryRunTarget,
+  SlackCanvas,
+  SlackChannel,
+  SlackMessage,
+  SlackUser,
+  WorkspaceConfig,
+  SavedItem,
+  SearchMatch,
+  ChannelSearchResult,
+  PeopleSearchResult,
+  UnreadChannel,
+  UnreadThread,
+  UnreadThreads,
+  SlackTeam,
+  SlackUsergroup,
+  UsergroupMember,
+  CustomEmoji,
+  DraftSummary,
+  IdentityResult,
+  ProfileCheck,
+  ScheduledMessageSummary,
+  DryRunPreview,
+  DryRunTarget,
+  SlackFile,
 } from '../types/index.ts';
 import { isUsergroupEnabled } from './usergroups.ts';
 import { extractTables, formatTableRows } from './table-blocks.ts';
@@ -532,6 +550,27 @@ export function formatSearchMessages(
   return output;
 }
 
+// Format file search results
+export function formatSearchFiles(query: string, matches: SlackFile[], total: number): string {
+  let output = chalk.bold(`🔍 File Search Results for "${query}" (${total} total)\n\n`);
+
+  matches.forEach((file, idx) => {
+    const name = file.title || file.name || 'Untitled';
+    const created = file.created ?? file.timestamp;
+    const when = created === undefined ? '' : ` ${chalk.dim(`[${formatTimestamp(String(created))}]`)}`;
+    const details = [`ID: ${file.id}`, file.pretty_type || file.filetype || 'unknown type'];
+    if (file.size !== undefined) details.push(formatFileSize(file.size));
+    if (file.user) details.push(`by ${file.user}`);
+
+    output += `  ${chalk.dim(`${idx + 1}.`)} ${getFileIcon(file.filetype)} ${chalk.bold(name)}${when}\n`;
+    output += `     ${chalk.dim(details.join(' | '))}\n`;
+    if (file.permalink) output += `     ${chalk.dim(file.permalink)}\n`;
+    output += '\n';
+  });
+
+  return output;
+}
+
 // Format channel search results
 export function formatChannelSearchResults(
   query: string,
@@ -746,6 +785,44 @@ export function formatCanvasContent(canvas: SlackCanvas, markdown: string): stri
 }
 
 // Format file size to human-readable string
+// An icon for a file type, for lists.
+export function getFileIcon(filetype?: string): string {
+  const icons: Record<string, string> = {
+    png: '🖼️', jpg: '🖼️', jpeg: '🖼️', gif: '🖼️', webp: '🖼️',
+    pdf: '📄', docx: '📝', doc: '📝',
+    xlsx: '📊', xls: '📊', csv: '📊',
+    pptx: '📽️', ppt: '📽️',
+    mp4: '🎬', mov: '🎬', webm: '🎬',
+    mp3: '🎵', wav: '🎵',
+    zip: '📦', json: '📋', txt: '📄',
+  };
+  return icons[filetype || ''] || '📎';
+}
+
+// Format a file list (files list, search files).
+export function formatFileList(files: SlackFile[], users: Map<string, SlackUser>): string {
+  let output = chalk.bold(`📁 Files (${files.length})\n\n`);
+
+  files.forEach((file, idx) => {
+    const name = file.name || file.title || 'Untitled';
+    const user = file.user ? users.get(file.user) : undefined;
+    const userName = user?.real_name || user?.name || file.user || 'Unknown';
+    const created = file.created ?? file.timestamp;
+    const when = created === undefined ? 'Unknown date' : formatTimestamp(String(created));
+    const size = file.size === undefined ? 'unknown size' : formatFileSize(file.size);
+
+    output += `${chalk.dim(`${idx + 1}.`)} ${getFileIcon(file.filetype)} ${chalk.bold(name)}\n`;
+    output += `   ${chalk.dim(`ID: ${file.id}`)}\n`;
+    output += `   ${chalk.dim(`Type: ${file.pretty_type || file.filetype || 'unknown'} | Size: ${size}`)}\n`;
+    output += `   ${chalk.dim(`By: @${userName} | ${when}`)}\n`;
+    const downloadUrl = file.url_private_download || file.url_private;
+    if (downloadUrl) output += `   ${chalk.dim(`URL: ${downloadUrl}`)}\n`;
+    output += '\n';
+  });
+
+  return output;
+}
+
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes === 0) return '0 B';

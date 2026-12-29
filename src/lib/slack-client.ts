@@ -1058,6 +1058,21 @@ export class SlackClient {
     return this.request('search.messages', params);
   }
 
+  // Search files (search.files): the same paging and sorting as search.messages.
+  async searchFiles(query: string, options: {
+    count?: number;
+    page?: number;
+    sort?: string;
+    sort_dir?: string;
+  } = {}): Promise<any> {
+    const params: Record<string, any> = { query };
+    if (options.count) params.count = options.count;
+    if (options.page) params.page = options.page;
+    if (options.sort) params.sort = options.sort;
+    if (options.sort_dir) params.sort_dir = options.sort_dir;
+    return this.request('search.files', params);
+  }
+
   // Search by module (browser: search.modules, standard: falls back to search.all)
   async searchModules(query: string, module: 'channels' | 'people', options: {
     count?: number;
@@ -1369,6 +1384,33 @@ export class SlackClient {
   // Get file info (used to get canvas download URL)
   async getFileInfo(fileId: string): Promise<any> {
     return this.request('files.info', { file: fileId });
+  }
+
+  // List files (files.list), newest first, one page at a time. `types` is
+  // Slack's comma-separated filter (images, videos, pdfs, snippets, ...).
+  async listFiles(options: {
+    channel?: string;
+    user?: string;
+    types?: string;
+    count?: number;
+    page?: number;
+  } = {}): Promise<any> {
+    const params: Record<string, any> = {};
+    if (options.channel) params.channel = options.channel;
+    if (options.user) params.user = options.user;
+    if (options.types) params.types = options.types;
+    if (options.count) params.count = options.count;
+    if (options.page) params.page = options.page;
+    return this.request('files.list', params);
+  }
+
+  // Ask Slack to transcribe an audio or video clip: what the "Generate
+  // transcript" button calls. Slack does not transcribe every clip on its own,
+  // so transcription.status can stay "none" until this runs. It changes the
+  // file in Slack, so it is not in retry.ts's READ_METHODS: an ambiguous
+  // failure is never repeated.
+  async retranscribeFile(fileId: string): Promise<any> {
+    return this.request('files.retranscribe', { file_id: fileId });
   }
 
   // Fetch a Slack-hosted file with the configured authentication. Returning the

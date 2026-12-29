@@ -36,6 +36,7 @@ export const READ_METHODS: ReadonlySet<string> = new Set([
   'files.list',
   'messages.list',
   'saved.list',
+  'search.files',
   'search.messages',
   'search.modules',
   'stars.list',

@@ -4,6 +4,7 @@ import { access, chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/p
 import { join, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { TRANSCRIPT_TIMING } from '../lib/transcript-generate.ts';
 import {
   confirmedOutputPath,
   createFilesCommand,
@@ -23,19 +24,26 @@ function longOptions(name: string): string[] {
 }
 
 describe('files command', () => {
-  it('exposes info, read, transcript, and download with one required file input', () => {
+  it('exposes list, info, read, transcript, download and download-all', () => {
     expect(createFilesCommand().commands.map((command) => command.name())).toEqual([
+      'list',
       'info',
       'read',
       'transcript',
       'download',
+      'download-all',
     ]);
-    for (const name of ['info', 'read', 'transcript', 'download']) {
-      expect(subcommand(name)?.registeredArguments.map((argument) => ({
-        name: argument.name(),
-        required: argument.required,
-      }))).toEqual([{ name: 'file-id-or-url', required: true }]);
+    const argumentsOf = (name: string) => subcommand(name)?.registeredArguments.map((argument) => ({
+      name: argument.name(),
+      required: argument.required,
+    }));
+    for (const name of ['info', 'read', 'download']) {
+      expect(argumentsOf(name)).toEqual([{ name: 'file-id-or-url', required: true }]);
     }
+    // A clip can also be named by the message it is attached to (--channel --ts).
+    expect(argumentsOf('transcript')).toEqual([{ name: 'file-id-or-url', required: false }]);
+    expect(argumentsOf('list')).toEqual([]);
+    expect(argumentsOf('download-all')).toEqual([]);
   });
 
   it('exposes the structured and raw output options on the right commands', () => {
@@ -43,14 +51,33 @@ describe('files command', () => {
     expect(longOptions('read')).toContain('--json');
     expect(longOptions('read')).toContain('--raw');
     expect(longOptions('download')).toContain('--output');
-    expect(longOptions('transcript')).toEqual(['--format', '--workspace', '--json', '--fields']);
+    expect(longOptions('transcript')).toEqual([
+      '--channel', '--ts', '--thread-ts', '--no-generate', '--timeout', '--format', '--workspace', '--json', '--fields',
+    ]);
+    expect(longOptions('list')).toEqual([
+      '--channel', '--user', '--types', '--limit', '--page', '--workspace', '--json', '--fields',
+    ]);
+    expect(longOptions('download-all')).toEqual([
+      '--channel', '--output', '--types', '--limit', '--workspace', '--json', '--yes',
+    ]);
   });
 
-  it('puts --yes on download, the only subcommand that writes to disk', () => {
+  it('puts --yes on download and download-all, the only subcommands that write to disk', () => {
     expect(longOptions('download')).toContain('--yes');
+    expect(longOptions('download-all')).toContain('--yes');
+    expect(longOptions('list')).not.toContain('--yes');
     expect(longOptions('info')).not.toContain('--yes');
     expect(longOptions('read')).not.toContain('--yes');
     expect(longOptions('transcript')).not.toContain('--yes');
+  });
+
+  it('generates a missing transcript by default, waits 120 seconds, and downloads into ./downloads', () => {
+    const option = (name: string, flag: string) => subcommand(name)?.options.find((o) => o.long === flag);
+    expect(option('transcript', '--no-generate')).toBeDefined();
+    expect(option('transcript', '--timeout')?.defaultValue).toBe('120');
+    expect(option('download-all', '--output')?.defaultValue).toBe('./downloads');
+    expect(option('download-all', '--limit')?.defaultValue).toBe('100');
+    expect(option('list', '--limit')?.defaultValue).toBe('100');
   });
 });
 
@@ -321,11 +348,15 @@ describe('files transcript (#526)', () => {
   let stderr: string;
   let savedExitCode: typeof process.exitCode;
 
+  const savedPollMs = TRANSCRIPT_TIMING.pollMs;
+
   beforeEach(() => {
     stdout = '';
     stderr = '';
     savedExitCode = process.exitCode;
     process.exitCode = 0;
+    // Poll at once instead of every 4 seconds.
+    TRANSCRIPT_TIMING.pollMs = 1;
     spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
       stdout += chunk.toString();
       return true;
@@ -340,6 +371,7 @@ describe('files transcript (#526)', () => {
 
   afterEach(() => {
     mock.restore();
+    TRANSCRIPT_TIMING.pollMs = savedPollMs;
     process.exitCode = savedExitCode ?? 0;
   });
 
@@ -355,21 +387,44 @@ describe('files transcript (#526)', () => {
     transcription: { status: 'complete', locale: 'en-US', preview: { content: 'So I was', has_more: true } },
   };
 
+  // `file` is what files.info returns; an array is one answer per call, the
+  // last repeated, to play a transcript being generated.
   function stub(file: unknown, content = VTT) {
     const downloads: Array<{ url: string; maxBytes: number }> = [];
     const infoCalls: string[] = [];
+    const retranscribes: string[] = [];
+    const historyCalls: unknown[] = [];
+    const repliesCalls: unknown[] = [];
+    const answers = Array.isArray(file) ? file : [file];
+    const messages = [
+      { ts: '1712345678.123456', files: [{ id: 'F0123456789', mimetype: 'video/mp4' }] },
+      { ts: '1712345679.000200', files: [{ id: 'F0123456789', mimetype: 'video/mp4' }] },
+    ];
     spyOn(authLib, 'getAuthenticatedClient').mockResolvedValue({
       workspaceHost: 'acme.slack.com',
       getFileInfo: async (id: string) => {
+        const answer = answers[Math.min(infoCalls.length, answers.length - 1)];
         infoCalls.push(id);
-        return { ok: true, file };
+        return { ok: true, file: answer };
+      },
+      retranscribeFile: async (id: string) => {
+        retranscribes.push(id);
+        return { ok: true };
+      },
+      getConversationHistory: async (channel: string, options: any) => {
+        historyCalls.push({ channel, ...options });
+        return { ok: true, messages: messages.filter((message) => message.ts === options.latest) };
+      },
+      getConversationReplies: async (channel: string, ts: string, options: any) => {
+        repliesCalls.push({ channel, ts, ...options });
+        return { ok: true, messages, has_more: false };
       },
       downloadFile: async (url: string, maxBytes: number) => {
         downloads.push({ url, maxBytes });
         return content;
       },
     } as any);
-    return { downloads, infoCalls };
+    return { downloads, infoCalls, retranscribes, historyCalls, repliesCalls };
   }
 
   async function transcript(args: string[]) {
@@ -467,12 +522,140 @@ describe('files transcript (#526)', () => {
       'This clip has no readable transcript (transcription status: queued)'],
     ['a non-media file', { mimetype: 'application/pdf', transcription: undefined, vtt: undefined }, 'invalid_input',
       'This file is not an audio or video clip (application/pdf). Only clips have transcripts.'],
-  ])('fails on %s without downloading', async (_name, override, code, message) => {
-    const { downloads } = stub({ ...clip, ...override });
-    await transcript(['F0123456789', '--json']);
+  ])('with --no-generate, fails on %s without downloading or asking Slack to transcribe', async (_name, override, code, message) => {
+    const { downloads, retranscribes } = stub({ ...clip, ...override });
+    await transcript(['F0123456789', '--no-generate', '--json']);
     expect(lastError()).toMatchObject({ code, message, retryable: false });
     expect(downloads).toEqual([]);
+    expect(retranscribes).toEqual([]);
     expect(stdout).toBe('');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('reads a finished transcript without asking Slack to transcribe', async () => {
+    const { retranscribes, infoCalls } = stub(clip);
+    await transcript(['F0123456789']);
+    expect(retranscribes).toEqual([]);
+    expect(infoCalls).toEqual(['F0123456789']);
+  });
+
+  it.each([
+    ['none', { transcription: { status: 'none' } }],
+    ['no transcription field', { transcription: undefined }],
+    ['failed', { transcription: { status: 'failed' } }],
+  ])('generates the transcript of a clip with status %s, then prints it', async (_name, override) => {
+    const { downloads, retranscribes, infoCalls } = stub([
+      { ...clip, vtt: undefined, ...override },
+      { ...clip, vtt: undefined, transcription: { status: 'processing' } },
+      clip,
+    ]);
+    await transcript(['F0123456789', '--json']);
+
+    expect(process.exitCode).toBe(0);
+    expect(retranscribes).toEqual(['F0123456789']);
+    // The first read, then one per poll until Slack reports complete.
+    expect(infoCalls).toEqual(['F0123456789', 'F0123456789', 'F0123456789']);
+    expect(downloads).toEqual([{ url: VTT_URL, maxBytes: 10 * 1024 * 1024 }]);
+    expect(JSON.parse(stdout)).toMatchObject({ id: 'F0123456789', status: 'complete', text: 'So I was thinking\nwe ship & test' });
+  });
+
+  it('waits for a clip Slack is already transcribing, without asking again', async () => {
+    const { retranscribes } = stub([{ ...clip, vtt: undefined, transcription: { status: 'processing' } }, clip]);
+    await transcript(['F0123456789']);
+
+    expect(process.exitCode).toBe(0);
+    expect(retranscribes).toEqual([]);
+    expect(stdout).toBe('So I was thinking\nwe ship & test\n');
+  });
+
+  it('reports a clip Slack could not transcribe after asking', async () => {
+    const { downloads, retranscribes } = stub([
+      { ...clip, vtt: undefined, transcription: { status: 'none' } },
+      { ...clip, vtt: undefined, transcription: { status: 'failed' } },
+    ]);
+    await transcript(['F0123456789', '--json']);
+
+    expect(retranscribes).toEqual(['F0123456789']);
+    expect(lastError()).toMatchObject({ code: 'not_found', message: 'Slack could not transcribe this clip' });
+    expect(downloads).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('gives up after --timeout seconds, saying the clip is still being transcribed', async () => {
+    TRANSCRIPT_TIMING.pollMs = 400;
+    const { downloads, retranscribes } = stub([
+      { ...clip, vtt: undefined, transcription: { status: 'none' } },
+      { ...clip, vtt: undefined, transcription: { status: 'processing' } },
+    ]);
+    await transcript(['F0123456789', '--timeout', '1', '--json']);
+
+    expect(retranscribes).toEqual(['F0123456789']);
+    expect(lastError()).toMatchObject({
+      code: 'not_found',
+      message: 'Slack is still transcribing this clip after 1 seconds (transcription status: processing)',
+    });
+    expect(lastError().hint).toContain('raise --timeout');
+    expect(downloads).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    ['a non-media file', { mimetype: 'application/pdf', transcription: undefined, vtt: undefined }, 'invalid_input',
+      'This file is not an audio or video clip (application/pdf). Only clips have transcripts.'],
+    ['a clip Slack does not transcribe', { transcription: { status: 'none' }, vtt: undefined, is_transcription_region_supported: false },
+      'not_found', 'This clip has no transcript, and Slack does not offer transcription for it'],
+  ])('never asks Slack to transcribe %s', async (_name, override, code, message) => {
+    const { retranscribes } = stub({ ...clip, ...override });
+    await transcript(['F0123456789', '--json']);
+    expect(retranscribes).toEqual([]);
+    expect(lastError()).toMatchObject({ code, message });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('finds the clip from the message it is attached to', async () => {
+    const { infoCalls, historyCalls } = stub(clip);
+    await transcript(['--channel', 'C0123456789', '--ts', 'p1712345678123456']);
+
+    expect(process.exitCode).toBe(0);
+    expect(historyCalls).toEqual([{
+      channel: 'C0123456789', latest: '1712345678.123456', oldest: '1712345678.123456', inclusive: true, limit: 1,
+    }]);
+    expect(infoCalls).toEqual(['F0123456789']);
+    expect(stdout).toBe('So I was thinking\nwe ship & test\n');
+  });
+
+  it('finds the clip on a thread reply with --thread-ts', async () => {
+    const { infoCalls, repliesCalls } = stub(clip);
+    await transcript(['--channel', 'C0123456789', '--ts', '1712345679.000200', '--thread-ts', '1712345678.123456']);
+
+    expect(process.exitCode).toBe(0);
+    expect(repliesCalls).toEqual([{ channel: 'C0123456789', ts: '1712345678.123456', limit: 200, cursor: undefined }]);
+    expect(infoCalls).toEqual(['F0123456789']);
+  });
+
+  it('fails, rather than use another message, when the message is not there', async () => {
+    const { infoCalls } = stub(clip);
+    await transcript(['--channel', 'C0123456789', '--ts', '1700000000.000001', '--json']);
+
+    expect(lastError()).toMatchObject({ code: 'not_found', message: 'Message 1700000000.000001 was not found in C0123456789' });
+    expect(infoCalls).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    [['F0123456789', '--channel', 'C0123456789', '--ts', '1712345678.123456'], 'Give a file ID or URL, or --channel with --ts, not both'],
+    [[], 'Give a file ID or URL, or --channel <id> --ts <timestamp>'],
+    [['--channel', 'C0123456789'], 'Give a file ID or URL, or --channel <id> --ts <timestamp>'],
+    [['--ts', '1712345678.123456'], 'Give a file ID or URL, or --channel <id> --ts <timestamp>'],
+    [['F0123456789', '--timeout', '0'], '--timeout must be a whole number of seconds, at least 1'],
+    [['F0123456789', '--timeout', 'soon'], '--timeout must be a whole number of seconds, at least 1'],
+  ])('refuses %j before any Slack call', async (args, message) => {
+    const { infoCalls, historyCalls } = stub(clip);
+    await transcript([...args, '--json']);
+    expect(lastError()).toMatchObject({ code: 'invalid_input' });
+    expect(lastError().message).toContain(message);
+    expect(infoCalls).toEqual([]);
+    expect(historyCalls).toEqual([]);
     expect(process.exitCode).toBe(1);
   });
 
