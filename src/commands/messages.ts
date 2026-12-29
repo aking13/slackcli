@@ -25,7 +25,7 @@ import { buildPreview, DRY_RUN_DESCRIPTION, DRY_RUN_FLAG, emitDryRun } from '../
 import type { DryRunTarget, ScheduledMessageSummary } from '../types/index.ts';
 import { CHANNEL_NAME_NOTE, describeCommand, USER_NAME_NOTE, type CommandHelp } from '../lib/help.ts';
 import { confirmWrite } from './usergroups.ts';
-import { failCommand } from '../lib/command-errors.ts';
+import { failCommand, slackErrorOf } from '../lib/command-errors.ts';
 import { InvalidInputError, NotFoundError } from '../lib/cli-errors.ts';
 import { resolveIdentifier, resolveUserList, lazyClient, splitUserRefs } from '../lib/name-resolver.ts';
 import { resolveMessageText } from '../lib/message-input.ts';
@@ -229,13 +229,18 @@ const HELP = {
   draft: {
     summary: 'Create an unsent draft for a human to review',
     description:
-      'Create an unsent draft in a channel, DM or thread; it appears in the Slack composer for a human ' +
-      'to review and send. Use "messages send" to post directly, or "messages send-draft" to post it later.',
+      'Create an unsent draft in a channel, DM or thread, optionally with files attached; it appears in the ' +
+      'Slack composer for a human to review and send. Nothing is posted. Use "messages send" to post directly, ' +
+      'or "messages send-draft" to post it later.',
     examples: [
       'slackcli messages draft --recipient-id C0123456789 --message "Release notes for review"',
+      'slackcli messages draft --recipient-id D0123456789 --thread-ts 1712345678.123456 --message "Looks good" --workspace acme',
+      'slackcli messages draft --recipient-id C0123456789 --message "Chart attached" --file ./chart.png --file ./data.csv',
+      'slackcli messages draft --recipient-id C0123456789 --message "*Heads up*: see <https://example.com|the doc>" --mrkdwn',
       'slackcli messages draft --permalink https://acme.slack.com/archives/C0123456789/p1712345678123456 --message-file ./reply.md --json',
     ],
-    json: '{ channel_id, draft_id, thread_ts? } (thread_ts only for a threaded draft).',
+    json:
+      '{ channel_id, draft_id, thread_ts?, file_ids? } (thread_ts only for a threaded draft, file_ids only with --file).',
     browserOnly: true,
     notes: [
       RECIPIENT_NOTE,
@@ -247,6 +252,14 @@ const HELP = {
       REPLY_LINK_NOTE,
       MESSAGE_TEXT_NOTE,
       STDIN_NOTE,
+      'The text is kept exactly as given: "messages list-drafts --json" returns the same string, so a draft ' +
+        'that reads differently later was edited by a human. --mrkdwn instead turns *bold*, _italic_, ~strike~, ' +
+        '`code`, <@U...> mentions and <url|label> links into formatting, as upstream slackcli does by default.',
+      '--file is repeatable. Each file is uploaded without being shared anywhere and attached to the draft, ' +
+        'so nothing is posted; it is all-or-nothing, and a failure after the upload reports the file IDs that ' +
+        'may remain in Slack. "messages send-draft" cannot post a draft that has files: send it from Slack.',
+      'Slack keeps one draft per thread and one per channel composer: a second one fails until the first is ' +
+        'sent or deleted ("messages list-drafts", then "messages delete-draft <id> --yes").',
       'Creates the draft immediately, with no confirmation prompt.',
     ],
     dryRun: true,
@@ -716,6 +729,23 @@ async function loadScheduledMessage(client: SlackClient, id: string): Promise<Sc
   return found;
 }
 
+// Slack allows one draft per thread (and one per channel composer). A second
+// drafts.create answers with the bare code attached_draft_exists; say what it
+// means and how to clear it.
+export const DRAFT_EXISTS_ERROR = {
+  message: 'This conversation or thread already has a draft, and Slack allows only one.',
+  hint:
+    'Send or edit the existing draft in Slack, or delete it first: run "slackcli messages list-drafts" ' +
+    'to find its ID, then "slackcli messages delete-draft <id> --yes".',
+} as const;
+
+// Upload a draft's attachments without sharing them anywhere, and return the
+// file IDs Slack gave them, in the order given.
+async function uploadDraftFiles(client: SlackClient, filePaths: string[]): Promise<string[]> {
+  const upload = await client.uploadFilesExternal(undefined, filePaths);
+  return upload.files?.flatMap(({ id }) => (id ? [id] : [])) ?? [];
+}
+
 export function createMessagesCommand(): Command {
   const messages = describeCommand(new Command('messages'), HELP.group);
 
@@ -1098,32 +1128,68 @@ export function createMessagesCommand(): Command {
     )
     .option('--thread-ts <timestamp>', 'Thread to draft a reply in (1234567890.123456 or p1234567890123456)')
     .option('--permalink <url>', 'Slack message link; drafts a reply in that message\'s thread (replaces --recipient-id and --thread-ts)')
+    .addOption(
+      // Repeatable, like `messages send --file`. The collector always yields an array.
+      new Option('--file <path>', 'Attach a file to the draft (repeatable). Uploaded unshared, so nothing is posted')
+        .argParser<string[]>((value, previous) => (previous ?? []).concat([value]))
+    )
+    .option('--mrkdwn', 'Format the text as Slack mrkdwn (*bold*, <url|label>, ...) instead of keeping it literal', false)
     .option('--workspace <id|name>', 'Workspace to use')
     .option('--json', 'Output the created draft as JSON', false)
     .option(DRY_RUN_FLAG, DRY_RUN_DESCRIPTION, false)
     .action(async (options) => {
       const spinner = ora('Creating draft...').start();
+      let unsharedFileIds: string[] | undefined;
 
       try {
         const message = await resolveMessageText(options);
+        const filePaths: string[] = options.file ?? [];
+        // Before any Slack call: a bad path must not cost a lookup or an upload.
+        const files = await Promise.all(filePaths.map((path) => checkUploadFile(path)));
         const { client, recipientId, target } = await resolveRecipient(options, spinner);
 
         if (options.dryRun) {
           client.requireBrowserAuth(DRAFT_CREATE_AUTH_MESSAGE);
           spinner.stop();
+          const payload = {
+            text: message,
+            ...(options.mrkdwn ? { mrkdwn: true } : {}),
+            ...(filePaths.length > 0
+              ? { files: filePaths, total_size: files.reduce((sum, file) => sum + file.size, 0) }
+              : {}),
+          };
           emitDryRun(
-            await buildPreview(client, 'create draft', recipientTarget(recipientId, target.threadTs), { text: message }, { lookupName: true }),
+            await buildPreview(client, 'create draft', recipientTarget(recipientId, target.threadTs), payload, { lookupName: true }),
             options.json,
           );
           return;
         }
 
+        // Drafts are browser-only. Refuse an app token here, before the upload,
+        // or the files would be left in Slack with no draft to hold them.
+        client.requireBrowserAuth(DRAFT_CREATE_AUTH_MESSAGE);
         const channelId = await openRecipient(client, recipientId, spinner);
+
+        if (filePaths.length > 0) {
+          spinner.text = filePaths.length === 1 ? `Uploading ${files[0].filename}...` : `Uploading ${filePaths.length} files...`;
+          unsharedFileIds = await uploadDraftFiles(client, filePaths);
+          // Slack must name every file, or the draft would silently lose one.
+          if (unsharedFileIds.length !== filePaths.length) {
+            throw new Error(
+              `Slack returned ${unsharedFileIds.length} file IDs for ${filePaths.length} uploaded files; the draft was not created`,
+            );
+          }
+        }
 
         spinner.text = 'Creating draft...';
         const response = await client.createDraft(channelId, message, {
           thread_ts: target.threadTs,
+          file_ids: unsharedFileIds,
+          literal: !options.mrkdwn,
         });
+        const fileIds = unsharedFileIds;
+        // The draft holds the files now: a later failure must not call them orphans.
+        unsharedFileIds = undefined;
 
         spinner.succeed('Draft created successfully!');
         if (options.json) {
@@ -1133,12 +1199,19 @@ export function createMessagesCommand(): Command {
             channel_id: channelId,
             draft_id: response.draft.id,
             ...(target.threadTs ? { thread_ts: target.threadTs } : {}),
+            ...(fileIds ? { file_ids: fileIds } : {}),
           });
         } else {
           success(`Draft ID: ${response.draft.id}`);
         }
       } catch (err: any) {
-        failCommand(err, { json: options.json, spinner, context: 'Failed to create draft' });
+        failCommand(err, {
+          json: options.json,
+          spinner,
+          context: 'Failed to create draft',
+          unsharedFileIds,
+          ...(slackErrorOf(err) === 'attached_draft_exists' ? DRAFT_EXISTS_ERROR : {}),
+        });
       }
     });
 

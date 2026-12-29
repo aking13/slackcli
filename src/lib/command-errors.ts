@@ -92,6 +92,8 @@ const SLACK_CODE_MAP: Readonly<Record<string, ErrorCode>> = {
   msg_too_long: 'invalid_input',
   no_text: 'invalid_input',
   too_many_attachments: 'invalid_input',
+  // drafts.create: Slack keeps one draft per thread (and per channel composer).
+  attached_draft_exists: 'invalid_input',
   time_in_past: 'invalid_input',
   time_too_far: 'invalid_input',
   // canvases.*: Markdown Slack cannot apply, or a canvas past its size limit.

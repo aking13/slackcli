@@ -871,6 +871,32 @@ describe('SlackClient.createDraft', () => {
       { type: 'link', url: 'https://x.test', text: 'docs' },
     ]);
   });
+
+  it('sends the text as one plain element with literal, markers and tokens untouched', async () => {
+    const client = new TestSlackClient();
+    const text = '*not bold* <@U1|bob> snake_case_name\nsecond line';
+
+    await client.createDraft('C123', text, { literal: true });
+
+    const blocks = JSON.parse(String(client.calls[0]?.params.blocks));
+    expect(blocks).toEqual([{
+      type: 'rich_text',
+      elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text }] }],
+    }]);
+  });
+
+  it('attaches no files by default and the given file IDs otherwise', async () => {
+    const client = new TestSlackClient();
+
+    await client.createDraft('C123', 'hi');
+    await client.createDraft('C123', 'hi', { file_ids: ['F1', 'F2'], thread_ts: '1712345678.123456' });
+
+    expect(client.calls[0]?.params.file_ids).toBe('[]');
+    expect(client.calls[1]?.params.file_ids).toBe('["F1","F2"]');
+    expect(JSON.parse(String(client.calls[1]?.params.destinations))).toEqual([
+      { channel_id: 'C123', thread_ts: '1712345678.123456', broadcast: false },
+    ]);
+  });
 });
 
 describe('SlackClient.deleteDraft', () => {

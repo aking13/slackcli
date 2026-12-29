@@ -339,6 +339,15 @@ export async function checkUploadFile(filePath: string): Promise<{ filename: str
   return { filename: basename(filePath), size: fileStats.size };
 }
 
+// A draft body that is the text itself: one rich_text section holding one
+// plain text element, with no mrkdwn interpretation.
+export function literalTextBlocks(text: string): Array<Record<string, unknown>> {
+  return [{
+    type: 'rich_text',
+    elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text }] }],
+  }];
+}
+
 // The refusals of the browser-only draft calls on an app token.
 export const DRAFT_CREATE_AUTH_MESSAGE = 'Draft creation requires browser authentication';
 export const DRAFT_LIST_AUTH_MESSAGE = 'Draft listing requires browser authentication';
@@ -829,9 +838,17 @@ export class SlackClient {
     return this.request('files.completeUploadExternal', params);
   }
 
-  // Create draft message
+  // Create draft message.
+  //
+  // `file_ids` attaches files already uploaded unshared (uploadFilesExternal
+  // with no channel), so nothing is posted until a human sends the draft.
+  // `literal` keeps the text exactly as given, in one plain text element,
+  // instead of parsing it as mrkdwn: what a later drafts.list returns is then
+  // the same string, which is how a caller tells an edited draft from its own.
   async createDraft(channelId: string, text: string, options: {
     thread_ts?: string;
+    file_ids?: string[];
+    literal?: boolean;
   } = {}): Promise<any> {
     this.requireBrowserAuth(DRAFT_CREATE_AUTH_MESSAGE);
 
@@ -843,9 +860,9 @@ export class SlackClient {
 
     const params: Record<string, any> = {
       client_msg_id: crypto.randomUUID(),
-      blocks: JSON.stringify(parseMrkdwn(text)),
+      blocks: JSON.stringify(options.literal ? literalTextBlocks(text) : parseMrkdwn(text)),
       destinations: JSON.stringify(destinations),
-      file_ids: '[]',
+      file_ids: JSON.stringify(options.file_ids ?? []),
       is_from_composer: 'false',
     };
 
